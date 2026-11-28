@@ -141,7 +141,7 @@ export function resolveAutoRefreshIntervalMs(status: CollectorStatus | null | un
 
 /**
  * 按当前模式决定实际刷新周期：分钟模式跟满节拍；日K/实时分时放宽到至少 60 秒，
- * 因为日K 盘中只有最后一根会变动，日均线变化极慢，没必要按 3 秒重取 320 根历史。
+ * 因为日K 盘中只有最后一根会变动，日均线变化极慢，没必要按 3 秒重取数百根历史。
  */
 export function resolveKlineRefreshIntervalMs(
   baseMs: number,

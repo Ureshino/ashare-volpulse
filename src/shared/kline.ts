@@ -14,8 +14,18 @@ export const DEFAULT_MINUTE_KLINE_PERIOD: MinuteKlinePeriod = 'm15';
 /** 每张图默认叠加的均线窗口 */
 export const KLINE_MA_WINDOWS = [7, 15, 55, 233] as const;
 
-/** 日K 单次请求条数：300 条即可同时算出 233 日均线 */
-export const DAILY_KLINE_LIMIT = 320;
+/**
+ * 日K 单次请求条数。
+ *
+ * 必须满足「MA233 预热 + 默认视窗 + 向左拖动余量」：
+ * - MA233 在第 233 根（index 232）才开始有值 —— 前 232 根只能当预热样本，画不出线；
+ * - 默认视窗是最近 120 根，若只取 320 根，视窗起点是 index 200 < 232，
+ *   前 32 根的 MA233 为 null（无样本），表现为「233 日线是断的」；
+ * - 取 233 + 120 - 1 = 352 根才让默认视窗全程有 MA233，再留约 148 根拖动余量 → 500。
+ *
+ * 不足 352 根的新股无法算出正确 MA233，此时该点保持 null（绝不补零缩短窗口）。
+ */
+export const DAILY_KLINE_LIMIT = 500;
 
 /** 分钟K 单次请求条数：腾讯 mkline 实测上限 800（≥900 会被服务端截回 320） */
 export const MINUTE_KLINE_LIMIT = 800;

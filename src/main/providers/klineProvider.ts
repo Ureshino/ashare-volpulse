@@ -202,7 +202,8 @@ export function parseTencentMinuteKlineResponse(
 
 /**
  * K 线取数适配器：
- * - 日K 走东方财富 push2his kline（fqt=1 前复权，lmt=320 足够算 233 日均线）
+ * - 日K 走东方财富 push2his kline（fqt=1 前复权；条数见 DAILY_KLINE_LIMIT，
+ *   需同时满足 MA233 预热 232 根 + 默认视窗 120 根，否则 233 日线在视窗内断裂）
  * - 分钟K 走腾讯 mkline（前复权口径，n=800 上限；东财分钟最多 496 根，算不出 MA233）
  */
 export class KlineProvider {

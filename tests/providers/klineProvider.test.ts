@@ -7,6 +7,7 @@ import {
   parseTencentMinuteKlineResponse,
   type FetchLike,
 } from '../../src/main/providers';
+import { DAILY_KLINE_LIMIT } from '../../src/shared/kline';
 
 const EASTMONEY_DAY_PAYLOAD = {
   rc: 0,
@@ -187,7 +188,9 @@ describe('KlineProvider requests', () => {
     expect(url).toContain('klt=101');
     expect(url).toContain('fqt=1');
     expect(url).toContain('secid=1.000001');
-    expect(url).toMatch(/lmt=3\d\d/);
+    expect(url).toContain(`lmt=${DAILY_KLINE_LIMIT}`);
+    // 条数必须够「MA233 预热 232 根 + 默认视窗 120 根」，否则 233 日线在视窗内断裂
+    expect(DAILY_KLINE_LIMIT).toBeGreaterThanOrEqual(233 + 120 - 1);
 
     expect(res.source).toBe('eastmoney');
     expect(res.degraded).toBe(false);

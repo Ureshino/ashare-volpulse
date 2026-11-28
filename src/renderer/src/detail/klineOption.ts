@@ -127,7 +127,7 @@ export function buildCandlestickOption(params: {
             ? `<div>成交量: ${formatAxisNumber(bar.volume / volumeScale.divisor, volumeScale.unit)}</div>`
             : '';
         // 收盘价后面附涨跌幅：K 线口径为「相对前一根 K 线收盘价」，首根无前收则不显示
-        // （不能用当日昨收兜底——日K 序列长达 320 根，首根的前收是另一个交易日）
+        // （不能用当日昨收兜底——日K 序列跨数百个交易日，首根的前收是另一个交易日）
         let closePctSuffix = '';
         const prevBar = idx > 0 ? bars[idx - 1] : undefined;
         if (prevBar && Number.isFinite(prevBar.close) && prevBar.close > 0) {
