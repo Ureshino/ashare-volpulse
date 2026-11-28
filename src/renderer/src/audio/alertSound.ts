@@ -23,9 +23,10 @@ interface ToneStep {
 }
 
 /**
- * 急放 vs 急缩区分音色设计：
+ * 三种方向区分音色设计：
  * - SURGE（急放）：上行明快三连脉冲（D5 → A5 → D6），快速上升感
  * - SHRINK（急缩）：下行沉稳双音（A4 → D4），低沉收敛感
+ * - PULLBACK（当日回踩到位）：温和两段缓升（E5 → G5），提示「支撑确认」而非放量急动
  */
 export const ALERT_TONE_PATTERNS: Record<AlertDirection, readonly ToneStep[]> = {
   SURGE: [
@@ -36,6 +37,10 @@ export const ALERT_TONE_PATTERNS: Record<AlertDirection, readonly ToneStep[]> = 
   SHRINK: [
     { frequency: 440.0, startOffsetSec: 0, durationSec: 0.12, type: 'sine', peakGain: 0.16 },
     { frequency: 293.66, startOffsetSec: 0.14, durationSec: 0.19, type: 'sine', peakGain: 0.18 },
+  ],
+  PULLBACK: [
+    { frequency: 659.25, startOffsetSec: 0, durationSec: 0.1, type: 'sine', peakGain: 0.14 },
+    { frequency: 783.99, startOffsetSec: 0.12, durationSec: 0.16, type: 'sine', peakGain: 0.16 },
   ],
 };
 

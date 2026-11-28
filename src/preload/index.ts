@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { IPC_CHANNELS, type PreloadApi } from '../shared/ipc';
+import type { KlineRequest } from '../shared/kline';
 import type {
   AlertDirection,
   AlertDispatchPayload,
@@ -24,6 +25,7 @@ const api: PreloadApi = {
   refreshMarketNow: () => ipcRenderer.invoke(IPC_CHANNELS.MARKET_REFRESH_NOW),
   searchTickers: (keyword: string, limit?: number) =>
     ipcRenderer.invoke(IPC_CHANNELS.TICKER_SEARCH, keyword, limit),
+  getKline: (request: KlineRequest) => ipcRenderer.invoke(IPC_CHANNELS.KLINE_GET, request),
 
   getMonitorConfig: () => ipcRenderer.invoke(IPC_CHANNELS.MONITOR_GET_CONFIG),
   updateMonitorConfig: (patch: Partial<MonitorConfig>) =>

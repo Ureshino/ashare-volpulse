@@ -37,6 +37,7 @@ function makeStockDataset(overrides?: Partial<EnergyChartDataset>): EnergyChartD
     prevCum,
     priceSeries: empty(), // 无价格曲线
     priceSeriesName: '分时<价>',
+    pricePrevClose: null,
     todayBar,
     prevBar,
     marginalDevSeries,
@@ -116,5 +117,53 @@ describe('chartOption', () => {
     const html = option.tooltip.formatter([{ dataIndex: 5 }]);
     expect(html).toContain('分时价格：<b>0.622</b>');
     expect(option.yAxis[1].axisLabel.formatter(0.622)).toBe('0.622');
+  });
+
+  it('appends day change pct after the price using prevClose from the dataset', () => {
+    const priceSeries = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    priceSeries[5] = 11;
+    // 昨收 10 → +10.00%
+    const ds = makeStockDataset({ priceSeries, pricePrevClose: 10 });
+
+    const option = buildEnergyChartOption(ds) as {
+      tooltip: { formatter: (params: unknown) => string };
+    };
+
+    const html = option.tooltip.formatter([{ dataIndex: 5 }]);
+    expect(html).toContain('分时&lt;价&gt;');
+    expect(html).toContain('11.00');
+    // 红涨色 + 粗体 + 带符号 + 两位小数
+    expect(html).toContain('#ff7b72');
+    expect(html).toContain('font-weight:700;">+10.00%');
+  });
+
+  it('uses the down color for a price below prevClose', () => {
+    const priceSeries = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    priceSeries[5] = 9;
+    // 昨收 10 → -10.00%
+    const ds = makeStockDataset({ priceSeries, pricePrevClose: 10 });
+
+    const option = buildEnergyChartOption(ds) as {
+      tooltip: { formatter: (params: unknown) => string };
+    };
+
+    const html = option.tooltip.formatter([{ dataIndex: 5 }]);
+    expect(html).toContain('#56d364');
+    expect(html).toContain('font-weight:700;">-10.00%');
+  });
+
+  it('omits the pct entirely when prevClose is unavailable instead of faking it', () => {
+    const priceSeries = new Array<number | null>(CHART_SLOT_COUNT).fill(null);
+    priceSeries[5] = 11;
+    const ds = makeStockDataset({ priceSeries, pricePrevClose: null });
+
+    const option = buildEnergyChartOption(ds) as {
+      tooltip: { formatter: (params: unknown) => string };
+    };
+
+    const html = option.tooltip.formatter([{ dataIndex: 5 }]);
+    // 仍显示价格，但不得出现任何臆造的百分比
+    expect(html).toContain('11.00');
+    expect(html).not.toContain('%</span>');
   });
 });

@@ -529,6 +529,13 @@ body,
   color: #7ee787;
 }
 
+/* 回踩到位属「支撑确认」提示，用中性蓝色，避免与红涨绿跌的涨跌语义混淆 */
+.hud-alert-banner.pullback {
+  background: var(--color-flat-soft);
+  border: 1px solid rgba(88, 166, 255, 0.5);
+  color: #a5d6ff;
+}
+
 .hud-conflict-banner {
   padding: 5px 8px;
   border-radius: 8px;
@@ -701,6 +708,10 @@ body,
 
 .hud-alert-banner-minimal.shrink {
   background: rgba(16, 36, 24, 0.94);
+}
+
+.hud-alert-banner-minimal.pullback {
+  background: rgba(16, 28, 48, 0.94);
 }
 
 /* ---------------- 详情浮层窗口 ---------------- */
@@ -909,6 +920,65 @@ body,
   flex-wrap: wrap;
 }
 
+/* 分时线页签 */
+.intraday-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* 图表卡内的标题行：名称、代码、最新价、当日涨幅按顺序从左排开 */
+.kline-chart-title {
+  margin-bottom: 6px;
+  flex: 0 0 auto;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 10px;
+}
+
+.detail-symbol-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.detail-symbol-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.intraday-quote {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.intraday-price {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.intraday-change {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.intraday-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.intraday-controls .segmented-group {
+  margin-left: 0;
+}
+
 /* 自选股管理 */
 .search-result-list,
 .watchlist-manage-list {
@@ -1054,6 +1124,10 @@ body,
 
 .alert-row.shrink {
   border-left: 3px solid var(--color-down);
+}
+
+.alert-row.pullback {
+  border-left: 3px solid var(--color-flat);
 }
 
 .alert-row.unread {

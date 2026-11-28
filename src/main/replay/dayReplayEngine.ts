@@ -31,6 +31,7 @@ import {
 } from '../../shared/constants';
 import { hasCybCrossSourceMismatch, toAggregatorBars } from '../../shared/seriesGuards';
 import type {
+  AlertDirection,
   AlertDispatchPayload,
   AlertEventRow,
   IntradayBarRow,
@@ -436,7 +437,7 @@ export class DayReplayEngine {
       name: string;
       tradeDate: string;
       minuteIndex: number;
-      direction: 'SURGE' | 'SHRINK';
+      direction: AlertDirection;
       slope: number;
       windowMultiple: number;
       cumRatio: number;
@@ -635,7 +636,7 @@ export class DayReplayEngine {
       name: string;
       tradeDate: string;
       minuteIndex: number;
-      direction: 'SURGE' | 'SHRINK';
+      direction: AlertDirection;
       slope: number;
       windowMultiple: number;
       cumRatio: number;
@@ -811,6 +812,11 @@ export class DayReplayEngine {
         todaySeries: [...shTodayVisible],
         minuteIndex,
         livePrice: shTodayVisible.length > 0 ? shTodayVisible[shTodayVisible.length - 1].price : null,
+        // 回放模式下没有实时快照，昨收取昨日分时的最后一根价格；缺失为 null，不补零
+        prevClose:
+          shPrevAll.length > 0 && Number.isFinite(shPrevAll[shPrevAll.length - 1].price)
+            ? shPrevAll[shPrevAll.length - 1].price
+            : null,
       },
       degraded,
       degradedReason,
@@ -831,7 +837,7 @@ export class DayReplayEngine {
       name: string;
       tradeDate: string;
       minuteIndex: number;
-      direction: 'SURGE' | 'SHRINK';
+      direction: AlertDirection;
       slope: number;
       windowMultiple: number;
       cumRatio: number;

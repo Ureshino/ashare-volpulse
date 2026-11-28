@@ -5,6 +5,7 @@ import {
   type EnergyChartDataset,
 } from '../../../shared/chartData';
 import { isExchangeFundSymbol } from '../../../shared/constants';
+import { getAlertDirectionMeta } from '../../../shared/alertDirection';
 import { formatSignedPct, formatTurnover, getSignedToneColor } from '../utils/format';
 
 export interface AxisUnitScale {
@@ -103,15 +104,18 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
     });
   }
 
-  // 异动告警散点（急放红 / 急缩绿，落在滚动边际量比趋势线上）
+  // 异动告警散点（急放红 / 急缩绿 / 回踩到位蓝，落在滚动边际量比趋势线上）
   const surgeScatter: Array<{ value: [number, number]; meta: ChartAlertMarker }> = [];
   const shrinkScatter: Array<{ value: [number, number]; meta: ChartAlertMarker }> = [];
+  const pullbackScatter: Array<{ value: [number, number]; meta: ChartAlertMarker }> = [];
   for (const m of dataset.alertMarkers) {
     const point = { value: [m.slotIndex, m.marginalDevPct] as [number, number], meta: m };
     if (m.direction === 'SURGE') {
       surgeScatter.push(point);
-    } else {
+    } else if (m.direction === 'SHRINK') {
       shrinkScatter.push(point);
+    } else {
+      pullbackScatter.push(point);
     }
   }
 
@@ -188,7 +192,18 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         }
         if (priceVal !== null) {
           const priceDigits = isExchangeFundSymbol(dataset.symbol) ? 3 : 2;
-          lines.push(`<div>${safePriceName}：<b>${priceVal.toFixed(priceDigits)}</b></div>`);
+          // 分时价后面附当日涨跌幅（相对昨收），粗体强调；昨收缺失时只显示价格、不臆造涨跌幅。
+          // 颜色仍遵循 A 股红涨绿跌硬约束（涨=粗体红、跌=粗体绿、平=粗体中性）。
+          let priceSuffix = '';
+          const preClose = dataset.pricePrevClose;
+          if (preClose !== null && Number.isFinite(preClose) && preClose > 0) {
+            const pct = ((priceVal - preClose) / preClose) * 100;
+            const color = getSignedToneColor(pct);
+            priceSuffix = ` <span style="color:${color};font-weight:700;">${formatSignedPct(pct, 2)}</span>`;
+          }
+          lines.push(
+            `<div>${safePriceName}：<b>${priceVal.toFixed(priceDigits)}</b>${priceSuffix}</div>`
+          );
         }
         if (slotIndex > 0) {
           lines.push(
@@ -210,10 +225,14 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         }
         const markersHere = dataset.alertMarkers.filter((m) => m.slotIndex === slotIndex);
         for (const m of markersHere) {
-          const mc = m.direction === 'SURGE' ? '#ff7b72' : '#56d364';
+          const dirMeta = getAlertDirectionMeta(m.direction);
+          const mc =
+            m.direction === 'SURGE' ? '#ff7b72' : m.direction === 'SHRINK' ? '#56d364' : '#58a6ff';
           const tag = m.isReplay ? '[回放] ' : m.isSimulated ? '[模拟测试] ' : '';
+          const suffix =
+            m.direction === 'PULLBACK' ? '' : ` (${m.windowMultiple.toFixed(2)}x)`;
           lines.push(
-            `<div style="color:${mc};margin-top:3px;">● ${tag}${m.direction === 'SURGE' ? '快速放量' : '快速缩量'} (${m.windowMultiple.toFixed(2)}x)</div>`
+            `<div style="color:${mc};margin-top:3px;">● ${tag}${dirMeta.label}${suffix}</div>`
           );
         }
         return lines.join('');
@@ -548,6 +567,18 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         z: 6,
         itemStyle: { color: '#2ea043', borderColor: '#ffffff', borderWidth: 1 },
         data: shrinkScatter,
+      },
+      // 异动散点：当日回踩到位（蓝色菱形）
+      {
+        name: '回踩到位',
+        type: 'scatter',
+        xAxisIndex: 1,
+        yAxisIndex: 3,
+        symbol: 'diamond',
+        symbolSize: 10,
+        z: 6,
+        itemStyle: { color: '#58a6ff', borderColor: '#ffffff', borderWidth: 1 },
+        data: pullbackScatter,
       },
     ],
   };

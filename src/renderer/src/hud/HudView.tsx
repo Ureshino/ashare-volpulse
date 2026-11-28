@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { HUD_MINIMAL_WATCHLIST_LIMIT, MARKET_TOTAL_SYMBOL } from '../../../shared/constants';
+import { getAlertDirectionMeta } from '../../../shared/alertDirection';
 import type {
   AlertDirection,
   AlertDispatchPayload,
@@ -27,6 +28,18 @@ import {
 } from '../utils/format';
 
 const PULSE_DURATION_MS = 6000;
+
+/**
+ * HUD 告警横幅正文：放量/缩量展示斜率与区间倍数，回踩到位展示形态描述。
+ * 三种方向共用同一行渲染，避免新方向被误标成「急缩」。
+ */
+export function formatHudAlertText(alert: AlertDispatchPayload): string {
+  const meta = getAlertDirectionMeta(alert.direction);
+  if (alert.direction === 'PULLBACK') {
+    return `${alert.name} · ${meta.shortLabel}`;
+  }
+  return `${alert.name} · ${meta.shortLabel} (${formatSignedPct(alert.slope, 2)}/分 · ${alert.windowMultiple.toFixed(2)}x)`;
+}
 
 /** 极简模式仅按当前自选股顺序取前 N 条（默认 3 条），不补占位假数据 */
 export function selectMinimalWatchlist(
@@ -106,7 +119,9 @@ export function HudContent({
   const pulseClass = activeAlert
     ? activeAlert.direction === 'SURGE'
       ? 'pulse-surge'
-      : 'pulse-shrink'
+      : activeAlert.direction === 'SHRINK'
+        ? 'pulse-shrink'
+        : ''
     : '';
 
   const statusDotClass = isDegraded
@@ -266,14 +281,13 @@ export function HudContent({
           {/* 告警横幅：底部悬浮叠加展示，避免挤出第 3 条个股 */}
           {activeAlert && (
             <div
-              className={`hud-alert-banner hud-alert-banner-minimal no-drag ${activeAlert.direction === 'SURGE' ? 'surge' : 'shrink'}`}
+              className={`hud-alert-banner hud-alert-banner-minimal no-drag ${getAlertDirectionMeta(activeAlert.direction).tone}`}
               onClick={() => onOpenDetail({ symbol: activeAlert.symbol, tab: 'alerts' })}
               title="点击查看异动事件流"
             >
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {activeAlert.isReplay ? '[回放] ' : activeAlert.isSimulated ? '[模拟测试] ' : ''}
-                {activeAlert.name} · {activeAlert.direction === 'SURGE' ? '急放' : '急缩'} (
-                {formatSignedPct(activeAlert.slope, 2)}/分 · {activeAlert.windowMultiple.toFixed(2)}x)
+                {formatHudAlertText(activeAlert)}
               </span>
               {activeAlert.muted && <span className="badge badge-compact badge-warn">静音</span>}
             </div>
@@ -550,14 +564,13 @@ export function HudContent({
         {/* 呼吸告警即时横幅 */}
         {activeAlert && (
           <div
-            className={`hud-alert-banner no-drag ${activeAlert.direction === 'SURGE' ? 'surge' : 'shrink'}`}
+            className={`hud-alert-banner no-drag ${getAlertDirectionMeta(activeAlert.direction).tone}`}
             onClick={() => onOpenDetail({ symbol: activeAlert.symbol, tab: 'alerts' })}
             title="点击查看异动事件流"
           >
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {activeAlert.isReplay ? '[回放] ' : activeAlert.isSimulated ? '[模拟测试] ' : ''}
-              {activeAlert.name} · {activeAlert.direction === 'SURGE' ? '急放' : '急缩'} (
-              {formatSignedPct(activeAlert.slope, 2)}/分 · {activeAlert.windowMultiple.toFixed(2)}x)
+              {formatHudAlertText(activeAlert)}
             </span>
             {activeAlert.muted && <span className="badge badge-warn">静音</span>}
           </div>

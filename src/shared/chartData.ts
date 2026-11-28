@@ -45,6 +45,8 @@ export interface EnergyChartDataset {
   /** 叠加在右轴的价格 / 点位曲线（大盘总成交额自动参照上证指数点位） */
   priceSeries: Array<number | null>;
   priceSeriesName: string;
+  /** 价格曲线的昨收（前复权），tooltip 里算当日涨跌幅用；上游缺失为 null */
+  pricePrevClose: number | null;
   /** 今日 1 分钟增量成交额（元），槽位 0 固定为 null */
   todayBar: Array<number | null>;
   /** 昨日 1 分钟增量成交额（元），槽位 0 固定为 null */
@@ -157,6 +159,7 @@ export function buildEnergyChartDataset(params: {
       prevCum: emptyCum(),
       priceSeries: emptyCum(),
       priceSeriesName: '价格',
+      pricePrevClose: null,
       todayBar: emptyCum(),
       prevBar: emptyCum(),
       marginalDevSeries: emptyCum(),
@@ -187,6 +190,7 @@ export function buildEnergyChartDataset(params: {
   let degradedReason: string | null = null;
   let priceSeries = emptyCum();
   let priceSeriesName = '分时价';
+  let pricePrevClose: number | null = null;
   let liveMetricsMinute: number | null = null;
   let liveMetricsSlope: number | null = null;
   let liveMetricsDevPct: number | null = null;
@@ -254,6 +258,7 @@ export function buildEnergyChartDataset(params: {
     const shIndex = market.indices.find((i) => i.symbol === '000001.SH');
     if (shIndex) {
       priceSeriesName = '上证点位';
+      pricePrevClose = shIndex.quote?.prevClose ?? null;
       priceSeries = fillPriceFromBars(
         shIndex.todaySeries,
         shIndex.metrics?.minuteIndex ?? null,
@@ -261,6 +266,7 @@ export function buildEnergyChartDataset(params: {
       );
     } else if (total.shReference) {
       priceSeriesName = '上证点位';
+      pricePrevClose = total.shReference.prevClose ?? null;
       priceSeries = fillPriceFromBars(
         total.shReference.todaySeries,
         total.shReference.minuteIndex,
@@ -343,6 +349,7 @@ export function buildEnergyChartDataset(params: {
         target.metrics?.minuteIndex ?? null,
         target.quote?.price ?? null
       );
+      pricePrevClose = target.quote?.prevClose ?? null;
     }
   }
 
@@ -423,6 +430,7 @@ export function buildEnergyChartDataset(params: {
     prevCum,
     priceSeries,
     priceSeriesName,
+    pricePrevClose,
     todayBar,
     prevBar,
     marginalDevSeries,

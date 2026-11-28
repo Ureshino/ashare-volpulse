@@ -1,5 +1,6 @@
 import { Notification } from 'electron';
 import { getShanghaiParts, timestampToMinuteIndex } from '../../core/tradingClock';
+import { getAlertDirectionLabel } from '../../shared/alertDirection';
 import {
   MARKET_TOTAL_SYMBOL,
   MONITORED_INDEX_NAMES,
@@ -43,14 +44,30 @@ export function buildAlertNotification(
   event: AlertEventInput,
   isSimulated: boolean
 ): Omit<NativeNotificationRequest, 'silent'> {
-  const dirLabel = event.direction === 'SURGE' ? '快速放量' : '快速缩量';
-  const prefix = isSimulated ? '【模拟测试】' : event.direction === 'SURGE' ? '⚡ ' : '📉 ';
+  const dirLabel = getAlertDirectionLabel(event.direction);
+  const prefix = isSimulated
+    ? '【模拟测试】'
+    : event.direction === 'SURGE'
+      ? '⚡ '
+      : event.direction === 'SHRINK'
+        ? '📉 '
+        : '🔁 ';
   const title = `${prefix}${dirLabel} · ${event.name}`;
+
+  const simSuffix = isSimulated ? '（测试演练，非实盘信号）' : '';
+
+  // 回踩到位不含斜率/量比语义，正文直接使用判定得到的形态描述
+  if (event.direction === 'PULLBACK') {
+    return {
+      title,
+      body: `${event.message}${simSuffix}`,
+      symbol: event.symbol,
+    };
+  }
 
   const slopeText = `${formatSignedPct(event.slope, 2)}/分`;
   const multipleText = `${event.windowMultiple.toFixed(2)}x`;
   const ratioText = formatSignedPct(event.cumRatio * 100, 1);
-  const simSuffix = isSimulated ? '（测试演练，非实盘信号）' : '';
 
   const body = `斜率 ${slopeText} · 区间倍数 ${multipleText} · 同比 ${ratioText}${simSuffix}`;
   return {
@@ -155,10 +172,11 @@ export class AlertDispatcher {
         : MONITORED_INDEX_NAMES[symbol] ?? symbol);
 
     const isSurge = direction === 'SURGE';
-    const slope = isSurge ? 4.85 : -4.68;
-    const windowMultiple = isSurge ? 1.72 : 0.54;
-    const cumRatio = isSurge ? 0.146 : -0.118;
-    const dirLabel = isSurge ? '快速放量' : '快速缩量';
+    const isPullback = direction === 'PULLBACK';
+    const slope = isPullback ? 0 : isSurge ? 4.85 : -4.68;
+    const windowMultiple = isPullback ? 1 : isSurge ? 1.72 : 0.54;
+    const cumRatio = isPullback ? 0 : isSurge ? 0.146 : -0.118;
+    const dirLabel = getAlertDirectionLabel(direction);
 
     const event: AlertEventInput = {
       symbol,
@@ -169,7 +187,9 @@ export class AlertDispatcher {
       slope,
       windowMultiple,
       cumRatio,
-      message: `${SIMULATED_ALERT_PREFIX} ${name} 触发${dirLabel}演练（斜率 ${formatSignedPct(slope, 2)}/分，区间 ${windowMultiple.toFixed(2)}x）`,
+      message: isPullback
+        ? `${SIMULATED_ALERT_PREFIX} ${name} 触发${dirLabel}演练（15 分钟回踩 MA55 后止跌）`
+        : `${SIMULATED_ALERT_PREFIX} ${name} 触发${dirLabel}演练（斜率 ${formatSignedPct(slope, 2)}/分，区间 ${windowMultiple.toFixed(2)}x）`,
       createdAt: nowMs,
     };
 

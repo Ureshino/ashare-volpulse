@@ -1797,4 +1797,121 @@ describe('PollingScheduler', () => {
       db.close();
     }
   });
+
+  it('scans pullback hits for watchlist symbols in LIVE session and reports each symbol once per day', async () => {
+    const db = new AppDatabase(':memory:');
+    const tradeDate = '2026-11-24';
+    const nowMs = shanghaiToTimestampMs(tradeDate, 10, 35, 15);
+
+    db.upsertWatchlistItem({
+      symbol: '600000.SH',
+      name: '浦发银行',
+      sortOrder: 0,
+      alertEnabled: true,
+      customThresholdsJson: null,
+    });
+
+    const primary = createFakeProvider('tencent', {
+      fetchIntradayMinutes: vi.fn(async (symbol) => [
+        makeIntradayDay({
+          symbol,
+          tradeDate,
+          barCount: 65,
+          baseTurnoverPerMin: 2e9,
+        }),
+        makeIntradayDay({
+          symbol,
+          tradeDate: '2026-11-23',
+          barCount: 240,
+          baseTurnoverPerMin: 1.5e9,
+        }),
+      ]),
+      fetchBatchSnapshots: vi.fn(async (symbols) => {
+        const map = new Map<string, QuoteSnapshot>();
+        for (const sym of symbols) {
+          map.set(
+            sym,
+            makeSnapshot({ symbol: sym, tradeDate, timestampMs: nowMs, turnover: 133e9 })
+          );
+        }
+        return map;
+      }),
+    });
+
+    // 造 K 线：55 根历史把 MA55 钉在 10 附近，今日先上穿、再回踩、随后止跌
+    const flat = (count: number, close: number, startIndex: number) =>
+      Array.from({ length: count }, (_, i) => {
+        const minuteIndex = startIndex + i;
+        const label = minuteIndexToLabel(Math.min(minuteIndex, 239));
+        return {
+          time: `${tradeDate} ${label}`,
+          open: close,
+          close,
+          high: close,
+          low: close,
+          volume: 1000,
+          amount: 100_000,
+        };
+      });
+
+    const todayBars = (prefixTime: string[]) => [
+      { time: `${tradeDate} ${prefixTime[0]}`, open: 10, close: 10.6, high: 10.7, low: 10.3, volume: 1000, amount: 100_000 },
+      { time: `${tradeDate} ${prefixTime[1]}`, open: 10.5, close: 10.1, high: 10.5, low: 10.02, volume: 1000, amount: 100_000 },
+      { time: `${tradeDate} ${prefixTime[2]}`, open: 10.1, close: 10.4, high: 10.5, low: 10.05, volume: 1000, amount: 100_000 },
+    ];
+
+    const history = flat(55, 10, 0).map((bar, i) => ({
+      ...bar,
+      time: `${tradeDate} ${minuteIndexToLabel(i)}`,
+    }));
+    const bars5 = [...history, { time: `${tradeDate} 09:35`, open: 10, close: 10.5, high: 10.6, low: 10, volume: 1000, amount: 100_000 }];
+    const bars15 = [...history, ...todayBars(['10:00', '10:15', '10:30'])];
+    const bars30 = [...history, ...todayBars(['10:00', '10:30', '11:00'])];
+
+    const fetchMinuteSpy = vi.fn(async (_symbol: string, period: string) => {
+      const bars = period === 'm5' ? bars5 : period === 'm15' ? bars15 : bars30;
+      return {
+        symbol: '600000.SH',
+        name: '浦发银行',
+        period,
+        bars,
+        preClose: 10,
+        source: 'tencent' as const,
+        degraded: false,
+        degradedReason: null,
+      };
+    });
+
+    const triggered: AlertEventInput[] = [];
+    const scheduler = new PollingScheduler({
+      database: db,
+      primarySnapshotProvider: primary,
+      secondarySnapshotProvider: createFakeProvider('sina'),
+      hithinkProvider: createFakeHithink({ configured: true, tradingDays: [tradeDate] }),
+      primaryIntradayProvider: primary,
+      secondaryIntradayProvider: createFakeProvider('eastmoney'),
+      klineProvider: { fetchMinute: fetchMinuteSpy } as never,
+      nowFn: () => nowMs,
+      sleepFn: async () => {},
+      backfillDelayMs: 0,
+      onAlertTriggered: (ev) => triggered.push(ev),
+    });
+
+    await scheduler.tickOnce();
+
+    expect(fetchMinuteSpy).toHaveBeenCalledWith('600000.SH', 'm5');
+    expect(fetchMinuteSpy).toHaveBeenCalledWith('600000.SH', 'm15');
+    expect(fetchMinuteSpy).toHaveBeenCalledWith('600000.SH', 'm30');
+    expect(triggered).toHaveLength(1);
+    expect(triggered[0].direction).toBe('PULLBACK');
+    expect(triggered[0].symbol).toBe('600000.SH');
+    expect(triggered[0].message).toContain('浦发银行当日回踩到位');
+    expect(triggered[0].message).toContain('回踩 MA55');
+
+    // 同一标的同一交易日只上报一次（即使再次 tick）
+    await scheduler.tickOnce();
+    expect(triggered).toHaveLength(1);
+
+    db.close();
+  });
 });

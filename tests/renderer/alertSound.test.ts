@@ -93,6 +93,14 @@ describe('alertSound (Web Audio)', () => {
     expect(oscillators).toHaveLength(ALERT_TONE_PATTERNS.SHRINK.length);
     expect(oscillators.map((o) => o.frequencies[0])).toEqual([440, 293.66]);
     expect(oscillators.map((o) => o.type)).toEqual(['sine', 'sine']);
+
+    // 回踩到位使用独立的两段缓升音色，不能复用放量/缩量音
+    oscillators.length = 0;
+    const pullbackOk = await playAlertSound('PULLBACK', false);
+    expect(pullbackOk).toBe(true);
+    expect(oscillators).toHaveLength(ALERT_TONE_PATTERNS.PULLBACK.length);
+    expect(oscillators.map((o) => o.frequencies[0])).toEqual([659.25, 783.99]);
+    expect(oscillators.map((o) => o.type)).toEqual(['sine', 'sine']);
   });
 
   it('degrades gracefully when AudioContext is unavailable or resume hangs', async () => {

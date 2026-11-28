@@ -17,6 +17,7 @@ import type {
   WatchlistItemRow,
   WatchlistUpdateInput,
 } from './types';
+import type { KlineRequest, KlineResponse } from './kline';
 
 /** 主进程与渲染进程共享 IPC 通道定义 */
 export const IPC_CHANNELS = {
@@ -35,6 +36,7 @@ export const IPC_CHANNELS = {
   ALERT_MARK_ALL_READ: 'alert:mark-all-read',
   ALERT_SIMULATE: 'alert:simulate',
   TICKER_SEARCH: 'ticker:search',
+  KLINE_GET: 'kline:get',
   MONITOR_GET_CONFIG: 'monitor:get-config',
   MONITOR_UPDATE_CONFIG: 'monitor:update-config',
   MONITOR_CONFIG_UPDATED: 'monitor:config-updated',
@@ -70,6 +72,7 @@ export interface PreloadApi {
   getMarketState(): Promise<MarketDashboardState | null>;
   refreshMarketNow(): Promise<MarketDashboardState | null>;
   searchTickers(keyword: string, limit?: number): Promise<TickerSearchResult[]>;
+  getKline(request: KlineRequest): Promise<KlineResponse>;
   getMonitorConfig(): Promise<MonitorConfig>;
   updateMonitorConfig(patch: Partial<MonitorConfig>): Promise<MonitorConfig>;
   getWatchlist(): Promise<WatchlistItemRow[]>;

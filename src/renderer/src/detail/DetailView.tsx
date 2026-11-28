@@ -25,6 +25,7 @@ import {
 } from '../utils/format';
 import { AlertsPanel, type AlertHistoryScope } from './AlertsPanel';
 import { EnergyDualChart } from './EnergyDualChart';
+import { IntradayView } from './IntradayView';
 import { SettingsPanel } from './SettingsPanel';
 import { WatchlistPanel } from './WatchlistPanel';
 
@@ -298,6 +299,39 @@ export function DetailView() {
 
   const volBadge = formatVolumeState(metrics?.volumeState);
 
+  /** 标的切换胶囊：沪深两市 + 四大指数 + 全部自选股（分时能量页与分时线页共用） */
+  const symbolPills = (
+    <div className="symbol-pills">
+      <button
+        type="button"
+        className={`pill-btn ${selectedSymbol === MARKET_TOTAL_SYMBOL ? 'active' : ''}`}
+        onClick={() => setSelectedSymbol(MARKET_TOTAL_SYMBOL)}
+      >
+        沪深两市
+      </button>
+      {(market?.indices ?? []).map((idx) => (
+        <button
+          key={idx.symbol}
+          type="button"
+          className={`pill-btn ${selectedSymbol === idx.symbol ? 'active' : ''}`}
+          onClick={() => setSelectedSymbol(idx.symbol)}
+        >
+          {idx.name} ({idx.scope ?? '指数'})
+        </button>
+      ))}
+      {(market?.watchlist ?? []).map((stock) => (
+        <button
+          key={stock.symbol}
+          type="button"
+          className={`pill-btn pill-stock ${selectedSymbol === stock.symbol ? 'active' : ''}`}
+          onClick={() => setSelectedSymbol(stock.symbol)}
+        >
+          {stock.name}
+        </button>
+      ))}
+    </div>
+  );
+
   return (
     <div className="detail-viewport">
       <div className="detail-shell">
@@ -319,6 +353,13 @@ export function DetailView() {
           </div>
 
           <div className="detail-tabs no-drag">
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === 'intraday' ? 'active' : ''}`}
+              onClick={() => setActiveTab('intraday')}
+            >
+              分时线
+            </button>
             <button
               type="button"
               className={`tab-btn ${activeTab === 'chart' ? 'active' : ''}`}
@@ -370,38 +411,22 @@ export function DetailView() {
         </header>
 
         <main className="detail-body">
+          {activeTab === 'intraday' && (
+            <>
+              {symbolPills}
+              <IntradayView
+                symbol={selectedSymbol}
+                snapshot={selectedSnapshot}
+                displayName={displayName}
+                status={market?.status ?? null}
+              />
+            </>
+          )}
+
           {activeTab === 'chart' && (
             <>
               {/* 标的切换胶囊：沪深两市 + 四大指数 + 全部自选股 */}
-              <div className="symbol-pills">
-                <button
-                  type="button"
-                  className={`pill-btn ${selectedSymbol === MARKET_TOTAL_SYMBOL ? 'active' : ''}`}
-                  onClick={() => setSelectedSymbol(MARKET_TOTAL_SYMBOL)}
-                >
-                  沪深两市
-                </button>
-                {(market?.indices ?? []).map((idx) => (
-                  <button
-                    key={idx.symbol}
-                    type="button"
-                    className={`pill-btn ${selectedSymbol === idx.symbol ? 'active' : ''}`}
-                    onClick={() => setSelectedSymbol(idx.symbol)}
-                  >
-                    {idx.name} ({idx.scope ?? '指数'})
-                  </button>
-                ))}
-                {(market?.watchlist ?? []).map((stock) => (
-                  <button
-                    key={stock.symbol}
-                    type="button"
-                    className={`pill-btn pill-stock ${selectedSymbol === stock.symbol ? 'active' : ''}`}
-                    onClick={() => setSelectedSymbol(stock.symbol)}
-                  >
-                    {stock.name}
-                  </button>
-                ))}
-              </div>
+              {symbolPills}
 
               {/* 顶部关键指标卡 */}
               <section className="panel-card compact-card">

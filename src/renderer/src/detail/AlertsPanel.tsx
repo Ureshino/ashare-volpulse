@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { REPLAY_ALERT_PREFIX, SIMULATED_ALERT_PREFIX } from '../../../shared/constants';
+import { getAlertDirectionMeta } from '../../../shared/alertDirection';
 import type { AlertDirection, AlertEventRow } from '../../../shared/types';
 import { formatClockTime, formatSignedPct } from '../utils/format';
 
@@ -119,6 +120,13 @@ export function AlertsPanel({
             >
               急缩
             </button>
+            <button
+              type="button"
+              className={`seg-btn ${filter === 'PULLBACK' ? 'active' : ''}`}
+              onClick={() => setFilter('PULLBACK')}
+            >
+              当日回踩到位
+            </button>
           </div>
           <button
             type="button"
@@ -171,18 +179,18 @@ export function AlertsPanel({
         <div style={{ color: 'var(--text-secondary)', fontSize: '12px', padding: '16px 0' }}>
           {readFilter === 'UNREAD' && alerts.length > 0
             ? '当前范围内没有未读异动记录。'
-            : '暂无符合条件的异动告警记录。盘中触发快速放量或快速缩量时将自动记录并推送。'}
+            : '暂无符合条件的异动告警记录。盘中触发快速放量、快速缩量或当日回踩到位时将自动记录并推送。'}
         </div>
       ) : (
         <div className="alert-list">
           {filtered.map((item) => {
             const isReplay = item.message.startsWith(REPLAY_ALERT_PREFIX);
             const isSim = item.message.startsWith(SIMULATED_ALERT_PREFIX);
-            const isSurge = item.direction === 'SURGE';
+            const meta = getAlertDirectionMeta(item.direction);
             return (
               <div
                 key={item.id}
-                className={`alert-row clickable ${isSurge ? 'surge' : 'shrink'} ${item.isRead ? 'read' : 'unread'}`}
+                className={`alert-row clickable ${meta.tone} ${item.isRead ? 'read' : 'unread'}`}
                 onClick={() => {
                   if (!item.isRead) {
                     onMarkRead(item.id);
@@ -194,9 +202,7 @@ export function AlertsPanel({
                 <div className="alert-row-head">
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     {!item.isRead && <span className="unread-dot" aria-label="未读" />}
-                    <span className={`badge ${isSurge ? 'badge-up' : 'badge-down'}`}>
-                      {isSurge ? '快速放量' : '快速缩量'}
-                    </span>
+                    <span className={`badge ${meta.badgeClass}`}>{meta.label}</span>
                     <span
                       className={`badge badge-compact ${item.isRead ? 'badge-muted' : 'badge-unread'}`}
                     >
@@ -227,11 +233,15 @@ export function AlertsPanel({
                     </span>
                   </div>
                 </div>
-                <div className="alert-row-meta">
-                  斜率 {formatSignedPct(item.slope, 2)}/分 · 区间倍数{' '}
-                  {item.windowMultiple.toFixed(2)}x · 累计同比{' '}
-                  {formatSignedPct(item.cumRatio * 100, 1)}
-                </div>
+                {item.direction === 'PULLBACK' ? (
+                  <div className="alert-row-meta">15/30 分钟级别回踩自身 MA55 后止跌</div>
+                ) : (
+                  <div className="alert-row-meta">
+                    斜率 {formatSignedPct(item.slope, 2)}/分 · 区间倍数{' '}
+                    {item.windowMultiple.toFixed(2)}x · 累计同比{' '}
+                    {formatSignedPct(item.cumRatio * 100, 1)}
+                  </div>
+                )}
                 <div className="alert-row-message">{item.message}</div>
               </div>
             );

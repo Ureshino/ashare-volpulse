@@ -4,7 +4,7 @@ import type { CoreIndexSymbol, IndexScopeBadge, OptionalIndexSymbol } from './co
  * 前后端共享数据类型与 SQLite 持久化行契约
  */
 
-export type AlertDirection = 'SURGE' | 'SHRINK';
+export type AlertDirection = 'SURGE' | 'SHRINK' | 'PULLBACK';
 
 export type ProviderId = 'tencent' | 'sina' | 'eastmoney' | 'hithink';
 
@@ -140,6 +140,8 @@ export interface MarketTotalState {
     todaySeries: IntradayBarRow[];
     minuteIndex: number | null;
     livePrice: number | null;
+    /** 上证指数昨收点位（上一个交易日的收盘价），用于分时图 tooltip 的当日涨跌幅；缺失为 null，绝不补零 */
+    prevClose: number | null;
   } | null;
   degraded: boolean;
   degradedReason: string | null;
@@ -278,7 +280,7 @@ export interface WindowSize {
 }
 
 /** 详情浮层页签 */
-export type DetailTab = 'chart' | 'watchlist' | 'alerts' | 'settings';
+export type DetailTab = 'chart' | 'intraday' | 'watchlist' | 'alerts' | 'settings';
 
 /** 打开详情浮层的可选参数 */
 export interface OpenDetailOptions {

@@ -303,6 +303,7 @@ describe('buildEnergyChartDataset', () => {
             todaySeries: shBars,
             minuteIndex: 122,
             livePrice: 3566.88,
+            prevClose: 3540.5,
           },
         },
       },
@@ -314,5 +315,60 @@ describe('buildEnergyChartDataset', () => {
     expect(dataset.priceSeriesName).toBe('上证点位');
     expect(dataset.priceSeries[1]).toBeGreaterThan(0);
     expect(dataset.priceSeries[123]).toBe(3566.88);
+    // 上证指数卡片隐藏时，右轴点位曲线的昨收也要带出来，否则 tooltip 算不出当日涨跌幅
+    expect(dataset.pricePrevClose).toBe(3540.5);
+  });
+
+  it('carries the price curve prevClose so tooltips can compute day change pct', () => {
+    const base = makeDashboard();
+    const bars = base.indices[0].todaySeries;
+    const dataset = buildEnergyChartDataset({
+      market: {
+        ...base,
+        watchlist: [
+          {
+            symbol: '600519.SH',
+            name: '贵州茅台',
+            isIndex: false,
+            quote: {
+              symbol: '600519.SH',
+              name: '贵州茅台',
+              price: 1500,
+              prevClose: 1450,
+              open: 1460,
+              high: 1510,
+              low: 1455,
+              changeAmt: 50,
+              changePct: 3.45,
+              volumeShares: 1000,
+              turnover: 1.5e9,
+              tradeDate: '2026-11-25',
+              timestampMs: Date.now(),
+              source: 'tencent',
+            },
+            metrics: null,
+            auctionTurnover: 1e8,
+            prevAuctionTurnover: 9e7,
+            prevFullDayTurnover: 9e9,
+            todaySeries: bars.map((b) => ({ ...b, symbol: '600519.SH' })),
+            prevSeries: [],
+            degraded: false,
+            degradedReason: null,
+          },
+        ],
+      },
+      symbol: '600519.SH',
+      alerts: [],
+      slopeWindow: 5,
+    });
+
+    expect(dataset.pricePrevClose).toBe(1450);
+    // 昨收缺失时必须为 null，不得用 0 或当前价顶替
+    const noQuote = buildEnergyChartDataset({
+      market: { ...base, watchlist: [] },
+      symbol: '600519.SH',
+      alerts: [],
+    });
+    expect(noQuote.pricePrevClose).toBeNull();
   });
 });

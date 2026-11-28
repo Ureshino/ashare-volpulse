@@ -60,6 +60,34 @@ describe('AlertsPanel read/unread UI', () => {
     expect((html.match(/>标为已读</g) ?? []).length).toBe(1);
   });
 
+  it('renders the pullback direction with its own filter, badge and no slope metrics', () => {
+    const html = renderPanel({
+      alerts: [
+        makeAlert({
+          id: 3,
+          symbol: '002384.SZ',
+          name: '东山精密',
+          direction: 'PULLBACK',
+          slope: 0,
+          windowMultiple: 1.02,
+          cumRatio: 0,
+          message: '东山精密当日回踩到位：15 分钟回踩 MA55（72.52，最低偏差 0.10%）',
+          isRead: false,
+        }),
+      ],
+    });
+
+    // 筛选按钮存在且可选
+    expect(html).toContain('当日回踩到位');
+    // 行样式 ton 与徽章走 pullback，不再被误标成急缩
+    expect(html).toContain('alert-row clickable pullback unread');
+    expect(html).toContain('badge badge-flat');
+    expect(html).toContain('15/30 分钟级别回踩自身 MA55 后止跌');
+    // 回踩告警不展示斜率/量比（这两个字段对它没有语义）
+    expect(html).not.toContain('区间倍数');
+    expect(html).toContain('东山精密当日回踩到位');
+  });
+
   it('disables mark-all-read button and hides unread dots when all alerts are read', () => {
     const html = renderPanel({
       alerts: [

@@ -1,4 +1,5 @@
 import type { AlertDirection, AlertEventInput } from '../shared/types';
+import { getAlertDirectionLabel } from '../shared/alertDirection';
 import type { EnergyMetrics } from './energyEngine';
 
 /**
@@ -112,7 +113,7 @@ function formatAlertMessage(
   slope: number,
   windowMultiple: number
 ): string {
-  const dirLabel = direction === 'SURGE' ? '快速放量' : '快速缩量';
+  const dirLabel = getAlertDirectionLabel(direction);
   const slopeSign = slope >= 0 ? '+' : '';
   return `${name}${dirLabel}：斜率 ${slopeSign}${slope.toFixed(2)}%/分，区间量比 ${windowMultiple.toFixed(2)}x`;
 }

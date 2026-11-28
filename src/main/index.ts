@@ -9,6 +9,8 @@ import {
   MARKET_TOTAL_SYMBOL,
 } from '../shared/constants';
 import { IPC_CHANNELS } from '../shared/ipc';
+import { isValidMinutePeriod } from '../shared/kline';
+import type { KlineRequest, KlineResponse } from '../shared/kline';
 import type {
   AlertDirection,
   AlertEventInput,
@@ -27,6 +29,7 @@ import { AlertDispatcher } from './alerts';
 import {
   EastmoneyProvider,
   HithinkProvider,
+  KlineProvider,
   SinaProvider,
   TencentProvider,
 } from './providers';
@@ -67,6 +70,7 @@ let trayManager: TrayManager | null = null;
 let bossKeyManager: BossKeyManager | null = null;
 let alertDispatcher: AlertDispatcher | null = null;
 let scheduler: PollingScheduler | null = null;
+let klineProvider: KlineProvider | null = null;
 let replayEngine: DayReplayEngine | null = null;
 let replayCliOptions: ReplayCliOptions | null = null;
 
@@ -336,6 +340,27 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle(
+    IPC_CHANNELS.KLINE_GET,
+    async (_event, request: KlineRequest): Promise<KlineResponse> => {
+      if (!klineProvider) {
+        throw new Error('KlineProvider is not initialized.');
+      }
+      const symbol = typeof request?.symbol === 'string' ? request.symbol.trim() : '';
+      const period = request?.period;
+      if (!symbol) {
+        throw new Error('Kline request requires a symbol.');
+      }
+      if (period === 'day') {
+        return klineProvider.fetchDaily(symbol);
+      }
+      if (!isValidMinutePeriod(period)) {
+        throw new Error(`Unsupported kline period: ${String(period)}`);
+      }
+      return klineProvider.fetchMinute(symbol, period);
+    }
+  );
+
   ipcMain.handle(IPC_CHANNELS.MONITOR_GET_CONFIG, (): MonitorConfig => {
     if (!monitorSettingsStore) {
       throw new Error('MonitorSettingsStore is not initialized.');
@@ -520,7 +545,7 @@ function registerIpcHandlers(): void {
       if (!alertDispatcher) {
         throw new Error('AlertDispatcher is not initialized.');
       }
-      if (direction !== 'SURGE' && direction !== 'SHRINK') {
+      if (direction !== 'SURGE' && direction !== 'SHRINK' && direction !== 'PULLBACK') {
         throw new Error(`Invalid alert direction: ${String(direction)}`);
       }
       const targetSymbol = symbol?.trim() || MARKET_TOTAL_SYMBOL;
@@ -566,6 +591,8 @@ function initServices(): void {
   const initialMonitorConfig = monitorSettingsStore.load();
 
   watchlistService = new WatchlistService(database);
+  // 分时页 K 线取数：日K 走东财 kline(fqt=1)，分钟K 走腾讯 mkline，与主看板轮询完全解耦
+  klineProvider = new KlineProvider();
 
   windowManager = new WindowManager({
     preloadPath: resolvePreloadPath(__dirname),
@@ -722,6 +749,7 @@ function initServices(): void {
       },
       onStateUpdate: broadcastMarketState,
       onAlertTriggered: handleAlertTriggered,
+      klineProvider,
     });
   }
 }

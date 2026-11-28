@@ -5,6 +5,8 @@ import {
   aggregateMarketTotalSeries,
   aggregateMarketTotalSnapshot,
   evaluateEnergy,
+  evaluatePullback,
+  formatPullbackMessage,
   getElapsedSecondsInMinute,
   getMarketPhase,
   getPrevTradingDate,
@@ -66,6 +68,7 @@ import {
   ProviderRequestError,
   defaultSleep,
   type HithinkProvider,
+  type KlineProvider,
   type MarketDataProvider,
   type SleepLike,
 } from '../providers';
@@ -84,6 +87,15 @@ const BACKFILL_RETRY_COOLDOWN_MS = 120_000;
 const CALENDAR_REPROBE_INTERVAL_MS = 30_000;
 const UPSTREAM_SNAPSHOT_STALE_MIN_MS = 60_000;
 const MAX_RECENT_ALERTS = 100;
+
+/** 「当日回踩到位」扫描间隔（每标的一次要拉 3 个周期的分钟 K，故限流到 60s） */
+const PULLBACK_SCAN_INTERVAL_MS = 60_000;
+
+/** 「当日回踩到位」只在盘中阶段扫描 */
+const PULLBACK_TRADING_PHASES: ReadonlySet<MarketPhase> = new Set<MarketPhase>([
+  'MORNING_SESSION',
+  'AFTERNOON_SESSION',
+]);
 
 const SEC_09_15 = 9 * 3600 + 15 * 60;
 const SEC_09_25 = 9 * 3600 + 25 * 60;
@@ -135,6 +147,8 @@ export interface PollingSchedulerOptions {
   onStateUpdate?: (state: MarketDashboardState) => void;
   /** 告警事件派发入口（Phase 4 接入通知与提示音） */
   onAlertTriggered?: (event: AlertEventInput) => void;
+  /** K 线取数（「当日回踩到位」判定用；缺省则不启用该规则） */
+  klineProvider?: KlineProvider | null;
 }
 
 function clampPollingInterval(sec: number): number {
@@ -249,6 +263,7 @@ export class PollingScheduler {
   private readonly backfillDelayMs: number;
   private readonly onStateUpdate?: (state: MarketDashboardState) => void;
   private readonly onAlertTriggered?: (event: AlertEventInput) => void;
+  private readonly klineProvider: KlineProvider | null;
 
   private readonly alertEngine: AlertEngine;
   private energyConfig: EnergyEngineConfig;
@@ -307,6 +322,10 @@ export class PollingScheduler {
   private postCloseSettleSnapshotDoneDate: string | null = null;
   private postCloseForceReconcilePending = false;
   private readonly recentAlerts: AlertEventInput[] = [];
+  /** 当日回踩到位：已上报过的 symbol（每标的每日最多上报一次） */
+  private readonly pullbackReportedSymbols = new Set<string>();
+  /** 当日回踩到位：上次扫描时间，用于限流（每 60s 最多一轮） */
+  private lastPullbackScanAt = 0;
   private latestState: MarketDashboardState | null = null;
 
   constructor(options: PollingSchedulerOptions) {
@@ -322,6 +341,7 @@ export class PollingScheduler {
     this.backfillDelayMs = options.backfillDelayMs ?? 150;
     this.onStateUpdate = options.onStateUpdate;
     this.onAlertTriggered = options.onAlertTriggered;
+    this.klineProvider = options.klineProvider ?? null;
 
     this.configuredIntervalSec = clampPollingInterval(
       options.configuredIntervalSec ?? DEFAULT_POLLING_INTERVAL_SEC
@@ -662,6 +682,8 @@ export class PollingScheduler {
 
     if (displayDateChanged) {
       this.alertEngine.resetCooldowns();
+      this.pullbackReportedSymbols.clear();
+      this.lastPullbackScanAt = 0;
       this.loadRecentAlertsFromDb(displayDate);
       this.loadPostCloseReconciledState(displayDate);
     }
@@ -898,6 +920,9 @@ export class PollingScheduler {
       await this.pollLiveSnapshots(monitoredSymbols, nameLookup, nowMs, phase);
       if (this.stopped) return this.buildStoppedFallbackState();
       await this.maybeRealignCybIntradayBaseline();
+      if (this.stopped) return this.buildStoppedFallbackState();
+      // 5.1 「当日回踩到位」扫描（仅自选股、仅盘中、每标的每日最多一次）
+      await this.scanPullbacks(watchlistItems, nowMs, phase);
       if (this.stopped) return this.buildStoppedFallbackState();
     }
 
@@ -1822,6 +1847,17 @@ export class PollingScheduler {
         ? prevAggSeries.bars[prevAggSeries.bars.length - 1].cumTurnover
         : null;
 
+    // 上证点位昨收：优先用快照里的昨收（腾讯 qt 快照 parts[4]），非法/为 0 时回落到昨日分时最后一根价格，
+    // 两者都不可用则保持 null（分时图 tooltip 只显示点位、不臆造涨跌幅），绝不用 0 顶替。
+    const shSnapPrevClose = this.latestSnapshots.get(shSym)?.prevClose ?? null;
+    const shPrevBarClose = shPrevBars.length > 0 ? shPrevBars[shPrevBars.length - 1].price : null;
+    const shReferencePrevClose =
+      shSnapPrevClose !== null && Number.isFinite(shSnapPrevClose) && shSnapPrevClose > 0
+        ? shSnapPrevClose
+        : shPrevBarClose !== null && Number.isFinite(shPrevBarClose) && shPrevBarClose > 0
+          ? shPrevBarClose
+          : null;
+
     let cumTurnover: number | null = null;
     let shTurnover: number | null = null;
     let szTurnover: number | null = null;
@@ -1971,6 +2007,7 @@ export class PollingScheduler {
         todaySeries: [...shTodayBars],
         minuteIndex: metrics?.minuteIndex ?? currentMinuteIndex,
         livePrice: this.mode === 'LIVE' ? (this.latestSnapshots.get(shSym)?.price ?? null) : null,
+        prevClose: shReferencePrevClose,
       },
       degraded,
       degradedReason,
@@ -2126,5 +2163,93 @@ export class PollingScheduler {
       this.recentAlerts.length = MAX_RECENT_ALERTS;
     }
     this.onAlertTriggered?.(res.event);
+  }
+
+  /**
+   * 「当日回踩到位」扫描：只扫自选股。
+   *
+   * 判定规则见 src/core/pullbackDetector.ts（15/30 分钟自身 MA55、最低价触及 MA55 上方 0.3% 内、
+   * 下一根收盘站上 MA55、当日 5 分钟级别先上穿过 MA55）。
+   *
+   * - 每标的当日最多上报一次（pullbackReportedSymbols）；
+   * - 整轮至少间隔 PULLBACK_SCAN_INTERVAL_MS，避免每次 tick 都打满上游；
+   * - 单标的取数失败只跳过该标的，不影响其它标的与本轮看板状态。
+   */
+  private async scanPullbacks(
+    watchlistItems: readonly WatchlistItemRow[],
+    nowMs: number,
+    phase: MarketPhase
+  ): Promise<void> {
+    const provider = this.klineProvider;
+    const tradeDate = this.displayTradeDate;
+    if (!provider || !tradeDate) return;
+    if (!PULLBACK_TRADING_PHASES.has(phase)) return;
+    if (nowMs - this.lastPullbackScanAt < PULLBACK_SCAN_INTERVAL_MS) return;
+    this.lastPullbackScanAt = nowMs;
+
+    const liveMinuteIndex = timestampToMinuteIndex(nowMs);
+    for (const item of watchlistItems) {
+      if (this.stopped) return;
+      const symbol = item.symbol;
+      if (!symbol) continue;
+      if (!item.alertEnabled) continue;
+      if (this.pullbackReportedSymbols.has(symbol)) continue;
+
+      // 仅对可映射到上游 K 线的 A 股代码生效（MARKET_TOTAL 等聚合伪代码没有 K 线）
+      if (!/^\d{6}\.(SH|SZ)$/.test(symbol)) continue;
+
+      let bars5;
+      let bars15;
+      let bars30;
+      try {
+        const [day5, day15, day30] = await Promise.all([
+          provider.fetchMinute(symbol, 'm5'),
+          provider.fetchMinute(symbol, 'm15'),
+          provider.fetchMinute(symbol, 'm30'),
+        ]);
+        bars5 = day5.bars;
+        bars15 = day15.bars;
+        bars30 = day30.bars;
+      } catch (err: unknown) {
+        // 取数失败只跳过该标的，绝不伪造数据
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(`[pullback] ${symbol} 取数失败，跳过本轮判定：${reason}`);
+        continue;
+      }
+
+      const result = evaluatePullback({ bars5, bars15, bars30, tradeDate });
+      if (!result.triggered) continue;
+
+      this.pullbackReportedSymbols.add(symbol);
+      const touch = result.touches[0];
+      const minuteIndex = liveMinuteIndex ?? this.resolveLastMinuteIndex(symbol);
+      const event: AlertEventInput = {
+        symbol,
+        name: item.name || symbol,
+        tradeDate,
+        minuteIndex,
+        direction: 'PULLBACK',
+        slope: 0,
+        windowMultiple: touch ? Math.round((touch.confirmClose / touch.ma55) * 100) / 100 : 1,
+        cumRatio: 0,
+        message: formatPullbackMessage(item.name || symbol, result.touches),
+        createdAt: nowMs,
+      };
+
+      this.recentAlerts.unshift(event);
+      if (this.recentAlerts.length > MAX_RECENT_ALERTS) {
+        this.recentAlerts.length = MAX_RECENT_ALERTS;
+      }
+      this.onAlertTriggered?.(event);
+    }
+  }
+
+  /** 取该标的今日最后一根已闭合分时的分钟索引，用于回踩告警定位 */
+  private resolveLastMinuteIndex(symbol: string): number {
+    const bars = this.todayBars.get(symbol);
+    if (bars && bars.length > 0) {
+      return bars[bars.length - 1].minuteIndex;
+    }
+    return 0;
   }
 }
