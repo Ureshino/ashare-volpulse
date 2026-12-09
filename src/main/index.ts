@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { app, ipcMain, safeStorage } from 'electron';
-import { getShanghaiParts } from '../core/tradingClock';
+import { getMarketPhase, getPrevTradingDate, getShanghaiParts } from '../core/tradingClock';
 import {
   APP_USER_MODEL_ID,
   DATABASE_FILENAME,
@@ -29,13 +29,16 @@ import { AlertDispatcher } from './alerts';
 import {
   EastmoneyProvider,
   HithinkProvider,
+  KlineCacheService,
   KlineProvider,
   SinaProvider,
   TencentProvider,
 } from './providers';
+import type { KlineCacheClockContext } from './providers';
 import { DayReplayEngine, parseReplayArgs, type ReplayCliOptions } from './replay';
 import { PollingScheduler } from './scheduler';
 import { AppDatabase } from './storage/database';
+import { KlineCacheStore, KLINE_CACHE_DIRNAME } from './storage/klineCacheStore';
 import { migrateLegacyUserDataDir } from './storage/legacyDataMigration';
 import { MonitorSettingsStore } from './storage/monitorSettingsStore';
 import { SecretStore } from './storage/secretStore';
@@ -71,6 +74,7 @@ let bossKeyManager: BossKeyManager | null = null;
 let alertDispatcher: AlertDispatcher | null = null;
 let scheduler: PollingScheduler | null = null;
 let klineProvider: KlineProvider | null = null;
+let klineCacheService: KlineCacheService | null = null;
 let replayEngine: DayReplayEngine | null = null;
 let replayCliOptions: ReplayCliOptions | null = null;
 
@@ -343,21 +347,22 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.KLINE_GET,
     async (_event, request: KlineRequest): Promise<KlineResponse> => {
-      if (!klineProvider) {
-        throw new Error('KlineProvider is not initialized.');
+      if (!klineCacheService) {
+        throw new Error('KlineCacheService is not initialized.');
       }
       const symbol = typeof request?.symbol === 'string' ? request.symbol.trim() : '';
       const period = request?.period;
       if (!symbol) {
         throw new Error('Kline request requires a symbol.');
       }
+      const forceRefresh = request?.forceRefresh === true;
       if (period === 'day') {
-        return klineProvider.fetchDaily(symbol);
+        return klineCacheService.fetchDaily(symbol, { forceRefresh });
       }
       if (!isValidMinutePeriod(period)) {
         throw new Error(`Unsupported kline period: ${String(period)}`);
       }
-      return klineProvider.fetchMinute(symbol, period);
+      return klineCacheService.fetchMinute(symbol, period, { forceRefresh });
     }
   );
 
@@ -560,6 +565,41 @@ function registerIpcHandlers(): void {
   );
 }
 
+/**
+ * 供 K 线缓存判断「当前数据应该到哪一天」的时钟上下文。
+ *
+ * 每次请求现算：跨午休、跨收盘后 phase 会变，缓存 TTL 与应有日期都跟着变，
+ * 固定一次会在阶段切换后给出错误判断。
+ *
+ * 交易日历读自本地 trading_days 表。**表为空时必须退化处理**：日历为空时
+ * getMarketPhase 会把任何一天都判成 CLOSED_DAY，而 CLOSED_DAY 的缓存有效期为无穷 ——
+ * 那会让盘中取到的分钟K 被永久当成新鲜数据，图表直接冻住。因此日历缺失时按
+ * 「今天开市」处理，只信时间窗：盘中正常走增量，非交易时段缓存照样能命中
+ * （此时最后一根日期会自然对不上，回源一次即可，绝不会拿旧数据当实时数据）。
+ */
+function buildKlineClockContext(): KlineCacheClockContext {
+  const nowMs = Date.now();
+  const parts = getShanghaiParts(nowMs);
+  const openDays = database ? database.getTradingDays(true).map((row) => row.date) : [];
+  const calendarDays = openDays.length > 0 ? openDays : [parts.dateStr];
+  const phase = getMarketPhase(nowMs, calendarDays);
+  return {
+    nowMs,
+    phase,
+    todayStr: parts.dateStr,
+    prevTradingDate: getPrevTradingDate(parts.dateStr, calendarDays),
+  };
+}
+
+/** 是否自选股（缓存只服务自选股，避免随手搜索的标的把缓存目录撑大） */
+function isWatchlistSymbol(symbol: string): boolean {
+  if (!watchlistService) return false;
+  const target = symbol.trim().toUpperCase();
+  return watchlistService
+    .list()
+    .some((item) => item.symbol.trim().toUpperCase() === target);
+}
+
 function initServices(): void {
   const userDataDir = app.getPath('userData');
   try {
@@ -593,6 +633,30 @@ function initServices(): void {
   watchlistService = new WatchlistService(database);
   // 分时页 K 线取数：日K 走东财 kline(fqt=1)，分钟K 走腾讯 mkline，与主看板轮询完全解耦
   klineProvider = new KlineProvider();
+
+  // 自选股 K 线本地缓存：文件存放于 userData/kline-cache，按「代码_周期.json」一份。
+  // 目的不是省掉刷新，而是省掉 500/800 根整车重取（见 core/klineCachePolicy）。
+  const klineCacheStore = new KlineCacheStore({
+    dir: path.join(userDataDir, KLINE_CACHE_DIRNAME),
+  });
+  klineCacheService = new KlineCacheService({
+    provider: klineProvider,
+    store: klineCacheStore,
+    resolveClockContext: () => buildKlineClockContext(),
+    // 只缓存自选股：临时搜索出来的非自选股不落盘，避免缓存目录被随意点击撑大
+    isCacheable: (symbol) => isWatchlistSymbol(symbol),
+  });
+  try {
+    const removed = klineCacheStore.pruneStale(Date.now());
+    if (removed > 0) {
+      console.info(`[kline-cache] 清理 ${removed} 个过期缓存文件`);
+    }
+  } catch (err: unknown) {
+    console.warn(
+      '[kline-cache] 过期缓存清理跳过：',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
 
   windowManager = new WindowManager({
     preloadPath: resolvePreloadPath(__dirname),

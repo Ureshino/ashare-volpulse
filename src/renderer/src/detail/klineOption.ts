@@ -1,19 +1,40 @@
 import type { EChartsCoreOption } from 'echarts/core';
 import type { KlineBarRow, KlineMaSeries } from '../../../shared/kline';
-import { klinePeriodLabel, resolveKlineZoomStart, type KlinePeriod } from '../../../shared/kline';
+import {
+  klinePeriodLabel,
+  lastMaValue,
+  resolveKlineZoomStart,
+  type KlinePeriod,
+} from '../../../shared/kline';
 import { escapeHtml, formatAxisNumber } from './chartOption';
 import { formatPrice, formatSignedPct, getSignedToneColor } from '../utils/format';
 
-/** 均线配色：7 / 15 / 55 / 233，与同花顺习惯接近（短中长线区分明显） */
+/**
+ * 均线配色：7 / 15 / 20 / 55 / 60 / 233，与同花顺习惯接近（短中长线区分明显）。
+ * 20 与 60 是后加的档位，分别用橙、青，避免与既有四色的金/蓝/紫/绿混淆。
+ */
 export const MA_COLORS: Record<number, string> = {
   7: '#f0b72f',
   15: '#58a6ff',
+  20: '#ff8a65',
   55: '#d2a8ff',
+  60: '#39c5cf',
   233: '#56d364',
 };
 
 export function maColor(window: number): string {
   return MA_COLORS[window] ?? '#8b949e';
+}
+
+/**
+ * 图例文案：`MA7 12.34`。
+ * 把最新一根的均线数值直接写进图例，用户不必再为了看均线数值去悬停 tooltip。
+ * 数值随每次重建 option 刷新（日K/分钟K 都是盘后或盘中重新取数后重建）。
+ */
+function maLegendLabel(series: KlineMaSeries, name: string): string {
+  const value = lastMaValue(series);
+  if (value === null) return `${name} —`;
+  return `${name} ${formatPrice(value)}`;
 }
 
 function pickVolumeScale(bars: readonly KlineBarRow[]): { divisor: number; unit: string } {
@@ -39,8 +60,9 @@ function maTooltipLines(maSeries: readonly KlineMaSeries[], index: number): stri
 
 /**
  * 构建蜡烛图（日K / 分钟K 共用）：
- * - 上网格：蜡烛 + 4 条均线（7/15/55/233，样本不足处断线，绝不补零）
+ * - 上网格：蜡烛 + 6 条均线（7/15/20/55/60/233，样本不足处断线，绝不补零）
  * - 下网格：成交量柱，红涨绿跌与蜡烛同色
+ * - 图例直接展示每条均线的最新数值（`MA20 12.34`），不必悬停 tooltip
  * - 支持滚轮 / 拖拽缩放（分钟K 800 根需要局部放大观察）
  */
 export function buildCandlestickOption(params: {
@@ -93,6 +115,10 @@ export function buildCandlestickOption(params: {
   // 默认视窗：日K 最近 120 根；分钟周期统一最近 50 根；数据不足则全量展示
   const zoomStart = resolveKlineZoomStart(period, bars.length);
 
+  // 图例：series 名保持 `MA7` 这类纯窗口名（图例点击开关要按名字匹配 series），
+  // 数值通过 formatter 追加，每条图例文字用它自己的均线色。
+  const maNameToSeries = new Map(maSeries.map((s) => [`MA${s.window}`, s]));
+
   return {
     animation: false,
     backgroundColor: 'transparent',
@@ -101,8 +127,16 @@ export function buildCandlestickOption(params: {
       left: 56,
       itemWidth: 12,
       itemHeight: 8,
+      itemGap: 10,
       textStyle: { color: '#8b949e', fontSize: 10 },
-      data: maSeries.map((s) => `MA${s.window}`),
+      data: maSeries.map((s) => ({
+        name: `MA${s.window}`,
+        textStyle: { color: maColor(s.window) },
+      })),
+      formatter: (label: string) => {
+        const series = maNameToSeries.get(label);
+        return series ? maLegendLabel(series, label) : label;
+      },
     },
     tooltip: {
       trigger: 'axis',

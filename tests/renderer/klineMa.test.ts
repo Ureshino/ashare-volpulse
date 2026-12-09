@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_MINUTE_KLINE_PERIOD,
+  INTRADAY_REFERENCE_MA_WINDOWS,
   KLINE_MA_WINDOWS,
   buildKlineMaSeries,
   computeKlineMa,
@@ -8,6 +9,7 @@ import {
   isValidMinutePeriod,
   klinePeriodLabel,
   lastMaValue,
+  pickIntradayMaSeries,
   resolveKlineZoomStart,
   type KlineBarRow,
 } from '../../src/shared/kline';
@@ -91,10 +93,17 @@ describe('computeKlineMa', () => {
 });
 
 describe('buildKlineMaSeries & lastMaValue', () => {
-  it('builds exactly the 7/15/55/233 windows in order', () => {
+  it('builds exactly the 7/15/20/55/60/233 windows in order', () => {
     const series = buildKlineMaSeries(makeBars([1, 2, 3]));
     expect(series.map((s) => s.window)).toEqual([...KLINE_MA_WINDOWS]);
-    expect(series).toHaveLength(4);
+    expect(series).toHaveLength(6);
+    expect(series.map((s) => s.window)).toEqual([7, 15, 20, 55, 60, 233]);
+  });
+
+  it('narrows the six curves down to the four intraday reference lines', () => {
+    const series = buildKlineMaSeries(makeBars([1, 2, 3]));
+    expect(pickIntradayMaSeries(series).map((s) => s.window)).toEqual([7, 15, 55, 233]);
+    expect([...INTRADAY_REFERENCE_MA_WINDOWS]).toEqual([7, 15, 55, 233]);
   });
 
   it('returns null for MA233 when only a short history is available', () => {

@@ -35,6 +35,17 @@ function runGit(args) {
   }
 }
 
+/**
+ * 打包版本号解析。优先级：
+ *   1) 环境变量 APP_VERSION（显式覆盖，最高优先级）
+ *   2) CI 的 GITHUB_REF_NAME（tag 触发时 tag 即权威，release.yml 会先 npm version 同步）
+ *   3) package.json 的 version（本地开发打包的唯一权威来源）
+ *
+ * 注意：这里刻意**不**再读取本地 git tag。历史上曾把 `git describe --tags` 放在
+ * package.json 之前，导致本地打了新版本号却没打 tag 时，产物名仍停留在旧 tag 上
+ * （例如 package.json=0.1.8、最近 tag=v0.1.7 → 产物名变成 0.1.7）。
+ * git tag 现在只用于 resolveVersionDrift() 的一致性提示，不参与决策。
+ */
 export function resolvePackageVersion() {
   const envAppVersion = parseSemverTag(process.env.APP_VERSION);
   if (envAppVersion) {
@@ -47,26 +58,28 @@ export function resolvePackageVersion() {
     return { version: ciTagVersion, source: `CI tag ${githubRefName}` };
   }
 
-  // 优先取当前提交可达的最新 v* tag，否则回退按版本号排序的全局最新 v* tag
-  const reachableTag = runGit(['describe', '--tags', '--abbrev=0', '--match', 'v*']);
-  const reachableVersion = parseSemverTag(reachableTag);
-  if (reachableVersion) {
-    return { version: reachableVersion, source: `git tag ${reachableTag}` };
-  }
-
-  const allTags = runGit(['tag', '--list', 'v*', '--sort=-v:refname'])
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  for (const tag of allTags) {
-    const ver = parseSemverTag(tag);
-    if (ver) {
-      return { version: ver, source: `git tag ${tag}` };
-    }
-  }
-
   const pkgVersion = readPackageVersion();
   return { version: pkgVersion, source: 'package.json' };
+}
+
+/**
+ * 纯函数：判断包版本与最近 tag 是否漂移。便于单测，不触碰 git。
+ */
+export function describeVersionDrift(version, reachableTag) {
+  const tagVersion = parseSemverTag(reachableTag);
+  if (!tagVersion || tagVersion === version) {
+    return null;
+  }
+  return { tag: reachableTag, tagVersion, version };
+}
+
+/**
+ * 比较 package.json 版本与当前提交可达的最新 v* tag，仅在两者不一致时返回漂移信息，
+ * 供打包日志提示「改了版本号但没打 tag」或「tag 落后于 package.json」。不参与版本决策。
+ */
+export function resolveVersionDrift(version) {
+  const reachableTag = runGit(['describe', '--tags', '--abbrev=0', '--match', 'v*']);
+  return describeVersionDrift(version, reachableTag);
 }
 
 /**
@@ -312,6 +325,14 @@ function main() {
 
   const { version, source } = resolvePackageVersion();
   console.log(`[package-app] 目标平台: ${targetPlatform} | 版本号: ${version} (来源: ${source})`);
+
+  const drift = resolveVersionDrift(version);
+  if (drift) {
+    console.warn(
+      `[package-app] 警告: package.json 版本 ${drift.version} 与最近 tag ${drift.tag} ` +
+        `(${drift.tagVersion}) 不一致，产物将使用 ${drift.version}；发版前记得打 tag v${drift.version}`,
+    );
+  }
 
   if (!skipBuild) {
     runNodeScript('node_modules/electron-vite/bin/electron-vite.js', ['build']);

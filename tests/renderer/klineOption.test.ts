@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { KlineBarRow, KlineMaSeries } from '../../src/shared/kline';
-import { buildKlineMaSeries } from '../../src/shared/kline';
+import { buildKlineMaSeries, pickIntradayMaSeries } from '../../src/shared/kline';
 import {
   MA_COLORS,
   buildCandlestickOption,
@@ -39,9 +39,12 @@ function makeBars(closes: number[]): KlineBarRow[] {
 
 describe('MA colors', () => {
   it('gives each default window a distinct color', () => {
-    const colors = [7, 15, 55, 233].map(maColor);
-    expect(new Set(colors).size).toBe(4);
+    const colors = [7, 15, 20, 55, 60, 233].map(maColor);
+    expect(new Set(colors).size).toBe(6);
     expect(MA_COLORS[7]).toBe(colors[0]);
+    // 20 / 60 是新增档位，必须各有色值，不能掉到中性灰
+    expect(MA_COLORS[20]).not.toBe('#8b949e');
+    expect(MA_COLORS[60]).not.toBe('#8b949e');
   });
 
   it('falls back to a neutral color for non-default windows', () => {
@@ -63,15 +66,49 @@ describe('buildCandlestickOption', () => {
   it('emits one line series per MA window plus a volume bar series', () => {
     const option = buildCandlestickOption({ bars, maSeries, period: 'm15', name: '测试' }) as any;
     const lineSeries = option.series.filter((s: any) => s.type === 'line');
-    expect(lineSeries).toHaveLength(4);
-    expect(lineSeries.map((s: any) => s.name)).toEqual(['MA7', 'MA15', 'MA55', 'MA233']);
+    expect(lineSeries).toHaveLength(6);
+    expect(lineSeries.map((s: any) => s.name)).toEqual([
+      'MA7',
+      'MA15',
+      'MA20',
+      'MA55',
+      'MA60',
+      'MA233',
+    ]);
     // 样本不足的均线必须保留 null，不允许 connectNulls 把缺口连起来
     expect(lineSeries[0].connectNulls).toBe(false);
-    expect(lineSeries[3].data.every((v: number | null) => v === null)).toBe(true);
+    expect(lineSeries[5].data.every((v: number | null) => v === null)).toBe(true);
 
     const volume = option.series.find((s: any) => s.type === 'bar');
     expect(volume).toBeDefined();
     expect(volume.xAxisIndex).toBe(1);
+  });
+
+  it('shows each MA latest value in the legend instead of tooltip only', () => {
+    // 收盘价 10..14，MA7 最后一根 = (8+9+10+11+12+13+14)/7 之类 —— 这里只要求数值正确出现在图例文字里
+    const closes = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+    const legendBars = makeBars(closes);
+    const legendMa = buildKlineMaSeries(legendBars);
+    const option = buildCandlestickOption({
+      bars: legendBars,
+      maSeries: legendMa,
+      period: 'day',
+      name: '测试',
+    }) as any;
+
+    // 图例项名字必须是纯窗口名（点击开关靠它匹配 series），颜色是该均线自己的色
+    const legendData = option.legend.data as Array<{ name: string; textStyle: { color: string } }>;
+    expect(legendData.map((d) => d.name)).toEqual(['MA7', 'MA15', 'MA20', 'MA55', 'MA60', 'MA233']);
+    expect(legendData[0].textStyle.color).toBe(maColor(7));
+    expect(legendData[2].textStyle.color).toBe(maColor(20));
+
+    // 图例文字 = `MAxx 最新值`
+    const ma7Last = legendMa[0].values.at(-1) as number;
+    expect(option.legend.formatter('MA7')).toBe(`MA7 ${ma7Last.toFixed(2)}`);
+    // 样本不足的窗口不允许造假数值，显示破折号
+    expect(option.legend.formatter('MA233')).toBe('MA233 —');
+    // 未知名字原样返回，不至于把图例搞成空白
+    expect(option.legend.formatter('K线')).toBe('K线');
   });
 
   it('keeps the two-grid layout and enables zoom for long minute series', () => {
@@ -319,8 +356,8 @@ describe('intradaySeries helpers', () => {
 
   it('skips MA windows without enough samples when building references', () => {
     const bars = makeBars(Array.from({ length: 20 }, (_v, i) => 10 + i * 0.01));
-    const references = buildMaReferences(buildKlineMaSeries(bars));
-    // 20 根样本只够 MA7 与 MA15
+    // 分时参考线只取 7/15/55/233 四条；20 根样本只够 MA7 与 MA15
+    const references = buildMaReferences(pickIntradayMaSeries(buildKlineMaSeries(bars)));
     expect(references.map((r) => r.window)).toEqual([7, 15]);
     for (const ref of references) {
       expect(ref.value).toBeGreaterThan(0);

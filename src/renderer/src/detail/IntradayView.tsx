@@ -4,9 +4,15 @@ import {
   DEFAULT_MINUTE_KLINE_PERIOD,
   buildKlineMaSeries,
   klinePeriodLabel,
+  pickIntradayMaSeries,
 } from '../../../shared/kline';
 import type { CollectorStatus, SymbolEnergySnapshot } from '../../../shared/types';
-import { formatPrice, formatSignedPct, getSignedToneClass } from '../utils/format';
+import {
+  formatClockTime,
+  formatPrice,
+  formatSignedPct,
+  getSignedToneClass,
+} from '../utils/format';
 import { KlineChart } from './KlineChart';
 import { buildCandlestickOption, buildIntradayLineOption } from './klineOption';
 import {
@@ -68,13 +74,18 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
   const minuteRequestRef = useRef(0);
 
   const fetchDay = useCallback(
-    async (targetSymbol: string, silent = false) => {
+    async (targetSymbol: string, options: { silent?: boolean; forceRefresh?: boolean } = {}) => {
+      const { silent = false, forceRefresh = false } = options;
       const requestId = dayRequestRef.current + 1;
       dayRequestRef.current = requestId;
       // 静默刷新不点亮 loading 态，避免自动刷新时按钮与空态闪烁
       if (!silent) setDayState((prev) => ({ data: prev.data, loading: true, error: null }));
       try {
-        const result = await window.api.getKline({ symbol: targetSymbol, period: 'day' });
+        const result = await window.api.getKline({
+          symbol: targetSymbol,
+          period: 'day',
+          forceRefresh,
+        });
         if (dayRequestRef.current !== requestId) return;
         setDayState({ data: result, loading: false, error: null });
       } catch (error) {
@@ -87,12 +98,21 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
   );
 
   const fetchMinute = useCallback(
-    async (targetSymbol: string, period: MinuteKlinePeriod, silent = false) => {
+    async (
+      targetSymbol: string,
+      period: MinuteKlinePeriod,
+      options: { silent?: boolean; forceRefresh?: boolean } = {}
+    ) => {
+      const { silent = false, forceRefresh = false } = options;
       const requestId = minuteRequestRef.current + 1;
       minuteRequestRef.current = requestId;
       if (!silent) setMinuteState((prev) => ({ data: prev.data, loading: true, error: null }));
       try {
-        const result = await window.api.getKline({ symbol: targetSymbol, period });
+        const result = await window.api.getKline({
+          symbol: targetSymbol,
+          period,
+          forceRefresh,
+        });
         if (minuteRequestRef.current !== requestId) return;
         setMinuteState({ data: result, loading: false, error: null });
       } catch (error) {
@@ -137,10 +157,10 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
     const periodMs = resolveKlineRefreshIntervalMs(autoRefreshIntervalMs, mode);
     const timer = window.setInterval(() => {
       if (mode === 'minute') {
-        void fetchMinute(symbol, minutePeriod, true);
+        void fetchMinute(symbol, minutePeriod, { silent: true });
         return;
       }
-      void fetchDay(symbol, true);
+      void fetchDay(symbol, { silent: true });
     }, periodMs);
 
     return () => {
@@ -168,7 +188,12 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
 
   const intradayPriceSeries = useMemo(() => buildIntradayPriceSeries(snapshot), [snapshot]);
 
-  const maReferences = useMemo(() => buildMaReferences(dayMaSeries), [dayMaSeries]);
+  // 分时图只取 7/15/55/233 四条参考线：一天只有一条价格曲线，
+  // 6 条水平虚线会把标签压在一起，20/60 日线留在日K 与分钟K 的曲线上看
+  const maReferences = useMemo(
+    () => buildMaReferences(pickIntradayMaSeries(dayMaSeries)),
+    [dayMaSeries]
+  );
 
   const quote = snapshot?.quote ?? null;
   // 昨收优先用实时快照（腾讯 parts[4]），快照缺失/为 0 时回落到日K 序列推导值。
@@ -230,11 +255,17 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
 
   const handleRefresh = () => {
     if (!isKlineSymbol(symbol)) return;
+    // 手动刷新一律回源（forceRefresh）：自动刷新吃缓存是为了省流，手动点必须是真数据
     if (mode === 'minute') {
-      void fetchMinute(symbol, minutePeriod);
+      void fetchMinute(symbol, minutePeriod, { forceRefresh: true });
       return;
     }
-    void fetchDay(symbol);
+    if (mode === 'day') {
+      void fetchDay(symbol, { forceRefresh: true });
+      return;
+    }
+    // 实时分时模式没有 K 线请求，沿用手动刷新语义重取日K（参考线依赖它）
+    void fetchDay(symbol, { forceRefresh: true });
   };
 
   const refreshDisabled = activeState.loading || !isKlineSymbol(symbol);
@@ -341,9 +372,18 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
                   activeState.data.source === 'eastmoney' ? '东方财富' : '腾讯财经'
                 }`
               : activePeriod === 'day'
-                ? '数据源：东方财富（前复权）'
+                ? // 日K 默认走东财，端点不可用时自动切腾讯，这里只能给范围描述
+                  '数据源：东方财富（前复权，失败自动切腾讯）'
                 : '数据源：腾讯财经（前复权）'}
           </span>
+          {/* 命中本地缓存时给出明确出处：缓存不是实时数据，必须让人一眼看出来 */}
+          {activeState.data?.fromCache && activeState.data.cachedAt ? (
+            <span className="muted-mono">
+              本地缓存 · {formatClockTime(activeState.data.cachedAt)}
+            </span>
+          ) : (
+            <span className="muted-mono">实时取数</span>
+          )}
           {activeState.error && <span className="tone-warn">取数失败：{activeState.error}</span>}
           {!activeState.error && activeState.data?.degraded && (
             <span className="tone-warn">降级：{activeState.data.degradedReason ?? '暂无数据'}</span>

@@ -2,6 +2,49 @@
 
 本文件记录 `ashare-volpulse` 的主要变更历史。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.8] - 2026-12-09
+
+### Added（均线扩到六条）
+- 分时线页签的**日K 与分钟K 图表新增 MA20 与 MA60**，均线从四条扩到六条：**MA7 / MA15 / MA20 / MA55 / MA60 / MA233**（按窗口由短到长排列，配色 `#f0b72f` / `#58a6ff` / `#ff8a65` / `#d2a8ff` / `#39c5cf` / `#56d364`）。
+- 日K / 分钟K 的**图例直接显示每条均线的最新数值**（如 `MA20 79.77`），不必再逐次移入 tooltip 读数。图例文字按各均线自身颜色着色；样本不足的窗口显示 `—`，不编造数值（与曲线 `null` 断线口径一致）。
+- 共享层新增 `INTRADAY_REFERENCE_MA_WINDOWS` 与 `pickIntradayMaSeries()`：六条均线一次算满，分时参考线只从结果中筛选，不重复计算。
+
+### Changed（分时参考线仍为四条）
+- **实时分时图仍只画四条水平虚线参考线（MA7 / MA15 / MA55 / MA233）**，未跟随扩到六条：分时一天只有一条价格曲线，六条水平虚线连同右侧标签会互相压住，可读性反而下降。MA20 / MA60 只在日K 与分钟K 的曲线上呈现。
+
+### Fixed（个股日K 断连）
+- **个股日K 刷新失败、报 `UND_ERR_SOCKET`**：东方财富 `push2his.eastmoney.com/api/qt/stock/kline/get` 会被上游主动断连（TLS 握手与证书均正常，发出请求后服务端直接 `Empty reply`，undici 抛 `UND_ERR_SOCKET`）。实测该端点 20/20 全部失败，而**同域其它路径（`trends2`、`robots.txt`）仍为 200**，换 host / 直连 IP / 换 HTTP 版本 / 完整浏览器头 / 带 cookie 均无效，属上游针对性拦截而非本地网络问题。
+
+### Fixed（打包产物版本号）
+- **`npm run package` 产物名里的版本号不跟随 `package.json`**：`scripts/package-app.mjs` 的 `resolvePackageVersion()` 原先在 `package.json` 之前读取 `git describe --tags`，只要工作区里存在旧 tag（如 `v0.1.7`）就命中该分支，导致 `package.json` 已是 0.1.8 而产物仍叫 `ashare-volpulse-0.1.7-mac-arm64.dmg`、app 内 `CFBundleShortVersionString` 也是 0.1.7。
+- 优先级改为：**`APP_VERSION` 环境变量 → CI 的 `GITHUB_REF_NAME`（`v*` tag）→ `package.json`**，本地 git tag 不再参与决策；CI 路径不变（发布流程本就会先 `npm version` 同步 package.json，tag 仍是权威）。
+- 新增 `resolveVersionDrift()` / `describeVersionDrift()`：仅在 package.json 版本与最近 tag 不一致时打印警告，提示发版前补打 tag，不改变产物版本。
+- 新增 `tests/scripts/packageVersion.test.ts`（9 例）与 `scripts/package-app.d.mts` 类型声明，锁定解析优先级与漂移判定；实测 `-c.extraMetadata.version=0.1.8` 构建后 `Info.plist` 的 `CFBundleShortVersionString` 为 `0.1.8`。
+
+### Added（日K 降级到腾讯）
+- **日K 自动降级到腾讯 `fqkline`**：`KlineProvider.fetchDaily()` 先试东财，遇到错误或空序列即切腾讯日K（`web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=<code>,day,,,500,qfq`），返回 501 根、`qfq` 前复权口径与东财 `fqt=1` 逐日核对一致（`sh600000` 2026-07-08 均为 开 8.43 / 收 8.58）。切换成功后在响应中标记 `degraded`，界面状态栏显示「降级：东方财富日K不可用（…），已切换腾讯财经」。
+- 新增 `parseTencentDailyKlineResponse()`：同时接受个股 `qfqday` 与指数 `day` 两种响应键；腾讯日K 不提供成交额，`amount` 保持 `null`（不估填），成交量按手 ×100 转股；昨收取序列倒数第二根收盘价（腾讯 `prec` 实测 `sz002384` 为 101.09，并非昨收 74.98，不可用）。
+
+### Added（自选股 K 线本地缓存）
+- **自选股 K 线文件缓存**：`<userData>/kline-cache/<代码>_<周期>.json`，一只标的一个周期一份文件（20–80KB）。三类写入方（日K、分钟K 各档）各自独立，互不覆盖。
+- 取数路径三档降级，核心目标是**省掉整车重取**而不是省掉刷新：
+  - **整段命中**（缓存最后一根 == 应有数据日期 且 年龄在 TTL 内）→ **零请求**返回。
+  - **尾部增量**（缓存已含当日但盘中已过期）→ 日K 只取 10 根、分钟K 只取 30 根，按时间键合并（同 `time` 以新取的为准），超上限裁掉最旧一段。
+  - **整段回源**（跨日首刷 / 缓存缺失 / 增量失败 / 增量返回空序列）。
+- TTL 按阶段分档：盘中**日K 60 秒**（与日K 自动刷新下限对齐）、**分钟K 0 秒**（分钟图必须跟住节拍，靠增量省流而非复用整份）；盘前/午休/盘后/非交易日为**无穷**，跨日失效由「最后一根日期 == 应有日期」判定，不依赖墙上日期，因此周末与节假日反复打开分时页也零请求。
+- 昨收口径：缓存与增量合并后**重新按序列倒数第二根推导**，避免增量段自己的倒数第二根导致口径漂移。
+- 只缓存自选股（`isCacheable` 回调），随手搜索的非自选股不落盘；启动时清理 30 天未更新的孤儿文件。
+- 回源彻底失败（东财+腾讯同时不可用）但有旧缓存时，返回缓存并标记 `degraded` + 原因文案（含缓存写入时刻），**绝不把过期数据当实时数据**；无缓存时原样抛出，不伪造空序列。
+- 空序列不写缓存（否则「今天还没开盘」会被固化成命中，之后再也刷不出数据）。
+- 缓存**永远不是真相来源**：文件缺失/JSON 损坏/版本不符/字段非法一律按未命中并删除坏文件；写失败只 `console.warn`，不让缓存成为新的失败点。写入走「临时文件 + rename」，进程被杀不留半截 JSON。
+- 界面：状态栏新增缓存出处提示（命中显示 `本地缓存 · HH:mm:ss`，否则 `实时取数`）；手动「立即刷新」以 `forceRefresh` 强制回源（仍走增量）。
+- 新增 `src/core/klineCachePolicy.ts`（纯策略，零 IO）、`src/main/storage/klineCacheStore.ts`（文件读写门面）、`src/main/providers/klineCacheService.ts`（三档降级编排）；`KlineProvider.fetchDaily/fetchMinute` 增加 `{ limit }` 以支持增量取数。
+
+### Docs
+- `README.md`、`docs/DATA_SOURCES.md`（4.5 节）同步六条均线口径，并补记「分时参考线为 7/15/55/233 子集」的取舍理由与「图例项名称必须保持纯窗口名，否则点击开关对不上 series」这个实现约束。
+- `docs/DATA_SOURCES.md` 4.5.3 新增 **A2 腾讯 `fqkline` 日K 备源**小节（端点、`n` 上限实测、`qfqday`/`day` 键差异、复权口径核对、降级链），并在 4.5.1 结论处加更新提示；`README.md` 数据口径同步。
+- `docs/DATA_SOURCES.md` 新增 **4.5.7 自选股 K 线本地缓存**小节（落盘形态、三档取数路径、应有数据日期、TTL 分档、昨日收盘价重推、降级标注、日历为空时的冻结风险），第 1 节选型总览补一行缓存口径。
+
 ## [0.1.7] - 2026-11-28
 
 ### Added

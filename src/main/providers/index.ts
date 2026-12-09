@@ -5,3 +5,4 @@ export * from './sinaProvider';
 export * from './eastmoneyProvider';
 export * from './hithinkProvider';
 export * from './klineProvider';
+export * from './klineCacheService';

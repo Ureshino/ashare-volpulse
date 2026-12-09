@@ -4,6 +4,7 @@ import {
   ProviderRequestError,
   parseEastmoneyKlineMeta,
   parseEastmoneyKlineResponse,
+  parseTencentDailyKlineResponse,
   parseTencentMinuteKlineResponse,
   type FetchLike,
 } from '../../src/main/providers';
@@ -37,6 +38,21 @@ const TENCENT_M15_PAYLOAD = {
         ['202611271330', '10.62', '10.63', '10.65', '10.59', '62708.00', {}, '1.88'],
         ['202611271345', '10.63', '10.64', '10.66', '10.60', '51200.00', {}, '1.53'],
         ['202611271400', '10.64', '10.58', '10.65', '10.55', '48900.00', {}, '1.46'],
+      ],
+    },
+  },
+};
+
+const TENCENT_DAY_PAYLOAD = {
+  code: 0,
+  msg: '',
+  data: {
+    sz002384: {
+      prec: 101.09,
+      qt: { sz002384: ['51', '东山精密', '002384'] },
+      qfqday: [
+        ['2026-12-08', '72.560', '74.980', '76.160', '71.400', '1045697.000'],
+        ['2026-12-09', '73.96', '73.33', '75.65', '72.50', '809442'],
       ],
     },
   },
@@ -227,5 +243,135 @@ describe('KlineProvider requests', () => {
     ) as unknown as FetchLike;
     const provider = new KlineProvider({ fetchImpl: badFetch });
     await expect(provider.fetchDaily('600000.SH')).rejects.toBeInstanceOf(ProviderRequestError);
+  });
+});
+
+describe('parseTencentDailyKlineResponse', () => {
+  it('parses qfqday rows and converts hand to shares', () => {
+    const payload = {
+      code: 0,
+      data: {
+        sz002384: {
+          prec: 101.09,
+          qt: { sz002384: ['51', '东山精密', '002384'] },
+          qfqday: [
+            ['2026-12-08', '72.560', '74.980', '76.160', '71.400', '1045697.000'],
+            ['2026-12-09', '73.96', '73.33', '75.65', '72.50', '809442'],
+          ],
+        },
+      },
+    };
+    const { bars, name, preClose } = parseTencentDailyKlineResponse(payload, '002384.SZ');
+
+    expect(name).toBe('东山精密');
+    expect(bars).toHaveLength(2);
+    expect(bars[1]).toEqual({
+      time: '2026-12-09',
+      open: 73.96,
+      close: 73.33,
+      high: 75.65,
+      low: 72.5,
+      volume: 809442 * 100,
+      // 腾讯日K无成交额字段，绝不用 0 或估值填充
+      amount: null,
+    });
+    // 昨收取序列倒数第二根收盘价，不用上游 prec（101.09 是参考价，不是昨收）
+    expect(preClose).toBe(74.98);
+  });
+
+  it('accepts the plain day key used by indices', () => {
+    const payload = {
+      data: { sh000001: { qt: {}, day: [['2026-12-09', '3630.07', '3635.07', '3644.24', '3613.72', '434697901']] } },
+    };
+    const { bars } = parseTencentDailyKlineResponse(payload, '000001.SH');
+    expect(bars).toHaveLength(1);
+    expect(bars[0].close).toBe(3635.07);
+  });
+
+  it('drops malformed rows and returns empty for an unknown symbol node', () => {
+    const payload = {
+      data: {
+        sh600000: {
+          qt: {},
+          qfqday: [
+            // 收盘价缺失 → 丢弃
+            ['2026-12-09', '10.62', '', '10.65', '10.59', '62708'],
+            // 紧凑日期 YYYYMMDD 也接受（normalizeDateStr 兼容两种写法）
+            ['20261209', '10.62', '10.63', '10.65', '10.59', '62708'],
+            ['2026-12-08', '10.60', '10.63', '10.65', '10.59', '62708'],
+          ],
+        },
+      },
+    };
+    const bars = parseTencentDailyKlineResponse(payload, '600000.SH').bars;
+    expect(bars.map((b) => b.time)).toEqual(['2026-12-08', '2026-12-09']);
+    expect(parseTencentDailyKlineResponse({ data: {} }, '600000.SH')).toEqual({
+      bars: [],
+      name: null,
+      preClose: null,
+    });
+  });
+});
+
+describe('KlineProvider daily fallback', () => {
+  it('switches to tencent daily kline when eastmoney drops the connection', async () => {
+    const captured: string[] = [];
+    const socketFetch = vi.fn(async (url: string | URL | Request) => {
+      captured.push(String(url));
+      if (String(url).includes('eastmoney')) {
+        // 复刻 undici 在服务端主动断连时抛出的 SocketError
+        const err = new TypeError('fetch failed');
+        (err as unknown as { cause: unknown }).cause = { code: 'UND_ERR_SOCKET' };
+        throw err;
+      }
+      return new Response(JSON.stringify(TENCENT_DAY_PAYLOAD), { status: 200 });
+    }) as unknown as FetchLike;
+
+    const provider = new KlineProvider({ fetchImpl: socketFetch });
+    const res = await provider.fetchDaily('002384.SZ');
+
+    expect(captured[0]).toContain('push2his.eastmoney.com');
+    expect(captured[1]).toContain('web.ifzq.gtimg.cn/appstock/app/fqkline/get');
+    expect(captured[1]).toContain('param=sz002384,day,,,500,qfq');
+    expect(captured[1]).toContain(`,,,${DAILY_KLINE_LIMIT},qfq`);
+
+    expect(res.source).toBe('tencent');
+    expect(res.bars).toHaveLength(2);
+    expect(res.preClose).toBe(74.98);
+    // 主源失败由备用源补齐：必须让界面能看出发生了切换
+    expect(res.degraded).toBe(true);
+    expect(res.degradedReason).toContain('东方财富');
+    expect(res.degradedReason).toContain('腾讯');
+  });
+
+  it('also falls back when eastmoney returns an empty series', async () => {
+    const fallbackFetch = vi.fn(async (url: string | URL | Request) => {
+      const payload = String(url).includes('eastmoney')
+        ? { data: { klines: [] } }
+        : TENCENT_DAY_PAYLOAD;
+      return new Response(JSON.stringify(payload), { status: 200 });
+    }) as unknown as FetchLike;
+
+    const provider = new KlineProvider({ fetchImpl: fallbackFetch });
+    const res = await provider.fetchDaily('002384.SZ');
+    expect(res.source).toBe('tencent');
+    expect(res.bars).toHaveLength(2);
+    expect(res.degraded).toBe(true);
+  });
+
+  it('throws the primary error when both sources fail', async () => {
+    const bothFailFetch = vi.fn(async (url: string | URL | Request) => {
+      let message = 'boom';
+      if (String(url).includes('eastmoney')) {
+        const err = new TypeError('fetch failed');
+        (err as unknown as { cause: unknown }).cause = { code: 'UND_ERR_SOCKET' };
+        throw err;
+      }
+      message = 'tencent boom';
+      throw new TypeError(message);
+    }) as unknown as FetchLike;
+
+    const provider = new KlineProvider({ fetchImpl: bothFailFetch });
+    await expect(provider.fetchDaily('002384.SZ')).rejects.toThrow(/UND_ERR_SOCKET/);
   });
 });

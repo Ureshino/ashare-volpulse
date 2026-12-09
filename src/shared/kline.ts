@@ -11,8 +11,18 @@ export type MinuteKlinePeriod = (typeof KLINE_MINUTE_PERIODS)[number];
 /** 默认分钟周期：15 分（同花顺默认档位） */
 export const DEFAULT_MINUTE_KLINE_PERIOD: MinuteKlinePeriod = 'm15';
 
-/** 每张图默认叠加的均线窗口 */
-export const KLINE_MA_WINDOWS = [7, 15, 55, 233] as const;
+/**
+ * 每张图默认叠加的均线窗口（日K / 分钟K 的曲线）：7 / 15 / 20 / 55 / 60 / 233。
+ * 顺序即图例顺序，按窗口由短到长排列，短中期均线聚在一起便于比较。
+ */
+export const KLINE_MA_WINDOWS = [7, 15, 20, 55, 60, 233] as const;
+
+/**
+ * 实时分时图水平参考线沿用的窗口：仍保持 7 / 15 / 55 / 233 四条。
+ * 分时图一天只有一条价格曲线，6 条水平虚线会互相压住标签、反而看不清，
+ * 因此 20 / 60 日均线只在日K 与分钟K 的曲线上出现。
+ */
+export const INTRADAY_REFERENCE_MA_WINDOWS = [7, 15, 55, 233] as const;
 
 /**
  * 日K 单次请求条数。
@@ -78,12 +88,24 @@ export interface KlineResponse {
   source: ProviderId;
   degraded: boolean;
   degradedReason: string | null;
+  /**
+   * 本次结果是否直接来自本地缓存（未发上游请求，或仅取了尾部增量）。
+   * 可选：外部/测试构造的对象不必提供，缺省视为 false。
+   */
+  fromCache?: boolean;
+  /** 缓存写入时间（毫秒时间戳）；未知时缺省。 */
+  cachedAt?: number | null;
 }
 
 /** 主进程取 K 线的入参 */
 export interface KlineRequest {
   symbol: string;
   period: KlinePeriod;
+  /**
+   * 跳过「整段缓存命中」，强制回源（仍会走尾部增量，避免整车重取）。
+   * 用户点「立即刷新」时传 true；自动刷新不传，让缓存尽量吃住重复请求。
+   */
+  forceRefresh?: boolean;
 }
 
 export interface KlineMaSeries {
@@ -159,12 +181,21 @@ export function computeKlineMa(
   return values;
 }
 
-/** 一次性算出 7 / 15 / 55 / 233 四条均线 */
+/** 一次性算出 7 / 15 / 20 / 55 / 60 / 233 六条均线 */
 export function buildKlineMaSeries(bars: readonly KlineBarRow[]): KlineMaSeries[] {
   return KLINE_MA_WINDOWS.map((window) => ({
     window,
     values: computeKlineMa(bars, window),
   }));
+}
+
+/**
+ * 从六条均线里挑出分时参考线要用的四条（7/15/55/233）。
+ * 六条已经算好，这里只做筛选，不重复计算；顺序仍按窗口由短到长。
+ */
+export function pickIntradayMaSeries(maSeries: readonly KlineMaSeries[]): KlineMaSeries[] {
+  const wanted = new Set<number>(INTRADAY_REFERENCE_MA_WINDOWS);
+  return maSeries.filter((s) => wanted.has(s.window));
 }
 
 /** 取某条均线的最后一个有效值（分时图水平参考线用） */
