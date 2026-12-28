@@ -1,4 +1,5 @@
 import { minuteIndexToLabel, TOTAL_TRADING_MINUTES } from '../../../core/tradingClock';
+import { MARKET_TOTAL_SYMBOL } from '../../../shared/constants';
 import type { KlineMaSeries } from '../../../shared/kline';
 import { lastMaValue } from '../../../shared/kline';
 import type { CollectorStatus, MarketPhaseType, SymbolEnergySnapshot } from '../../../shared/types';
@@ -59,6 +60,187 @@ export function buildMaReferences(maSeries: readonly KlineMaSeries[]): MaReferen
     references.push({ window: series.window, value });
   }
   return references;
+}
+
+/**
+ * 涨跌停幅度（%）：主板 10%、创业板/科创板 20%、北交所 30%，主板 ST 5%。
+ * 指数与沪深两市聚合口径没有涨跌停，返回 null，图表沿用原自适应 scale。
+ */
+export function resolvePriceLimitPct(
+  symbol: string | null | undefined,
+  name?: string | null,
+  isIndex?: boolean
+): number | null {
+  if (!symbol || symbol === MARKET_TOTAL_SYMBOL || isIndex) return null;
+  const [code = '', exchange = ''] = symbol.trim().toUpperCase().split('.');
+  if (exchange === 'BJ' || code.startsWith('4') || code.startsWith('8') || code.startsWith('92')) {
+    return 30;
+  }
+  if (
+    code.startsWith('300') ||
+    code.startsWith('301') ||
+    code.startsWith('302') ||
+    code.startsWith('688') ||
+    code.startsWith('689')
+  ) {
+    return 20;
+  }
+  if (name && /ST/i.test(name)) return 5;
+  return 10;
+}
+
+/**
+ * 分时均价线（VWAP）：累计成交额 / 累计成交量，按 241 槽铺开。
+ * 量或额缺失/为 0 的分钟保持 null，绝不补零。
+ */
+export function buildIntradayAverageSeries(
+  snapshot: SymbolEnergySnapshot | null | undefined
+): Array<number | null> {
+  const slots: Array<number | null> = new Array<number | null>(INTRADAY_SLOT_COUNT).fill(null);
+  if (!snapshot) return slots;
+
+  for (const bar of snapshot.todaySeries) {
+    if (bar.minuteIndex < 0 || bar.minuteIndex >= TOTAL_TRADING_MINUTES) continue;
+    const turnover = bar.cumTurnover;
+    const volume = bar.cumVolume;
+    if (!Number.isFinite(turnover) || turnover <= 0) continue;
+    if (!Number.isFinite(volume) || volume <= 0) continue;
+    const average = turnover / volume;
+    if (!Number.isFinite(average) || average <= 0) continue;
+    slots[bar.minuteIndex + 1] = average;
+  }
+
+  return slots;
+}
+
+export interface IntradayAxisBounds {
+  priceMin: number;
+  priceMax: number;
+  pctMin: number;
+  pctMax: number;
+  /** 固定涨跌停幅度（%） */
+  limitPct: number;
+}
+
+/**
+ * 分时图纵轴上下限（按板块上限与实际波动自适应，仍以昨收为中心）：
+ * - 个股按板块上限 10% / 20% / 30%（主板 ST 5%）：
+ *   实际分时（含均价线）相对昨收的最大绝对偏离向上按 5% 一档取整，最低 5%，且不超过板块上限。
+ *   例：科创板 20% 个股最大涨幅 ≤5% 展示 ±5%，>5% ≤10% 展示 ±10%，
+ *       >10% ≤15% 展示 ±15%，>15% 展示 ±20%；10% 个股 ≤5% 展示 ±5%，>5% 展示 ±10%；
+ *       北交所 30% 个股按 ±5/10/15/20/25/30 档位；主板 ST 5% 个股始终展示 ±5%。
+ * - 指数与聚合口径（priceLimitPct 为 null）没有涨跌限制：返回 null，
+ *   图表保持之前的自适应 scale（不额外加涨跌幅区间）
+ * - 昨收缺失返回 null，绝不臆造基准
+ */
+export function resolveIntradayAxisBounds(params: {
+  preClose: number | null;
+  priceLimitPct: number | null;
+  priceSeries: ReadonlyArray<number | null>;
+  averageSeries?: ReadonlyArray<number | null>;
+}): IntradayAxisBounds | null {
+  const { preClose, priceLimitPct, priceSeries, averageSeries } = params;
+  if (!isValidPositive(preClose)) return null;
+  if (priceLimitPct === null || !Number.isFinite(priceLimitPct) || priceLimitPct <= 0) {
+    return null;
+  }
+
+  let maxAbsPct = 0;
+  for (const series of [priceSeries, averageSeries ?? []]) {
+    for (const value of series) {
+      if (!isValidPositive(value)) continue;
+      const deviationPct = Math.abs((value - preClose) / preClose) * 100;
+      if (deviationPct > maxAbsPct) maxAbsPct = deviationPct;
+    }
+  }
+
+  // 5% 一档向上取整（最低 5%，最高到板块涨跌停上限）：减少小波动日轴线被撑得过宽
+  const bucketedPct = Math.max(5, Math.ceil((maxAbsPct - 1e-6) / 5) * 5);
+  const rangePct = Math.min(priceLimitPct, bucketedPct);
+
+  return {
+    priceMin: preClose * (1 - rangePct / 100),
+    priceMax: preClose * (1 + rangePct / 100),
+    pctMin: -rangePct,
+    pctMax: rangePct,
+    limitPct: priceLimitPct,
+  };
+}
+
+/** 同花顺公式里的乖离线系数：红线=均价/0.98848，绿线=均价*0.98848 */
+export const INTRADAY_BAND_FACTOR = 0.98848;
+
+export interface IntradayBandSeries {
+  upper: Array<number | null>;
+  lower: Array<number | null>;
+}
+
+/** 由分时均价线派生上下两条乖离线（同花顺红线/绿线），均价缺失的槽保持 null */
+export function buildIntradayBandSeries(
+  averageSeries: ReadonlyArray<number | null | undefined>
+): IntradayBandSeries {
+  const upper: Array<number | null> = [];
+  const lower: Array<number | null> = [];
+  for (const value of averageSeries) {
+    if (!isValidPositive(value)) {
+      upper.push(null);
+      lower.push(null);
+      continue;
+    }
+    upper.push(value / INTRADAY_BAND_FACTOR);
+    lower.push(value * INTRADAY_BAND_FACTOR);
+  }
+  return { upper, lower };
+}
+
+export type IntradayBandSignalKind = 'buy' | 'sell';
+
+export interface IntradayBandSignal {
+  index: number;
+  kind: IntradayBandSignalKind;
+  value: number;
+}
+
+/**
+ * 同花顺公式信号：
+ * - 下穿信号 := CROSS(红线, 最新) -> 卖点，箭头画在红线值上
+ * - 上穿信号 := CROSS(最新, 绿线) -> 买点，箭头画在绿线值上
+ * CROSS(A,B) 语义：前一根 A<=B 且当前根 A>B；缺数据的槽不产生信号。
+ */
+export function buildIntradayBandSignals(params: {
+  priceSeries: ReadonlyArray<number | null | undefined>;
+  upperSeries: ReadonlyArray<number | null | undefined>;
+  lowerSeries: ReadonlyArray<number | null | undefined>;
+}): IntradayBandSignal[] {
+  const { priceSeries, upperSeries, lowerSeries } = params;
+  const signals: IntradayBandSignal[] = [];
+  const length = priceSeries.length;
+  for (let i = 1; i < length; i += 1) {
+    const prevPrice = priceSeries[i - 1];
+    const currPrice = priceSeries[i];
+    if (!isValidPositive(prevPrice) || !isValidPositive(currPrice)) continue;
+    const prevUpper = upperSeries[i - 1];
+    const currUpper = upperSeries[i];
+    if (
+      isValidPositive(prevUpper) &&
+      isValidPositive(currUpper) &&
+      prevUpper <= prevPrice &&
+      currUpper > currPrice
+    ) {
+      signals.push({ index: i, kind: 'sell', value: currUpper });
+    }
+    const prevLower = lowerSeries[i - 1];
+    const currLower = lowerSeries[i];
+    if (
+      isValidPositive(prevLower) &&
+      isValidPositive(currLower) &&
+      prevPrice <= prevLower &&
+      currPrice > currLower
+    ) {
+      signals.push({ index: i, kind: 'buy', value: currLower });
+    }
+  }
+  return signals;
 }
 
 /** 价格必须是有限正数才算有效（缺失/0/NaN 一律视为无数据，绝不补零） */

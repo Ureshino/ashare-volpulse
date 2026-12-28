@@ -103,6 +103,13 @@ export class AlertDispatcher {
       options.sendNativeNotification ?? ((req) => this.sendElectronNotification(req));
   }
 
+  /** 研究策略提示，仅发送系统通知，不写入实盘告警历史。 */
+  notifyResearch(title: string, body: string, symbol?: string): void {
+    try { this.sendNativeNotification({ title: `📊 ${title}`, body, symbol, silent: true }); } catch (err: unknown) {
+      console.error('[alerts] Failed to display research notification:', err instanceof Error ? err.message : String(err));
+    }
+  }
+
   dispatch(event: AlertEventInput, options?: { isSimulated?: boolean }): AlertDispatchPayload {
     const isSimulated = Boolean(options?.isSimulated) || isSimulatedAlertMessage(event.message);
     const normalizedMessage =

@@ -8,6 +8,11 @@ import {
 } from '../../../shared/kline';
 import { escapeHtml, formatAxisNumber } from './chartOption';
 import { formatPrice, formatSignedPct, getSignedToneColor } from '../utils/format';
+import {
+  buildIntradayBandSeries,
+  buildIntradayBandSignals,
+  resolveIntradayAxisBounds,
+} from './intradaySeries';
 
 /**
  * 均线配色：7 / 15 / 20 / 55 / 60 / 233，与同花顺习惯接近（短中长线区分明显）。
@@ -25,6 +30,13 @@ export const MA_COLORS: Record<number, string> = {
 export function maColor(window: number): string {
   return MA_COLORS[window] ?? '#8b949e';
 }
+
+/** 实时分时图配色（与 IntradayView 上方均价数字共用，保证数字与曲线同色） */
+export const INTRADAY_AVERAGE_COLOR = '#f0b72f';
+export const INTRADAY_UPPER_BAND_COLOR = '#ff7b72';
+export const INTRADAY_LOWER_BAND_COLOR = '#56d364';
+export const INTRADAY_BUY_ARROW_COLOR = '#ff7b72';
+export const INTRADAY_SELL_ARROW_COLOR = '#56d364';
 
 /**
  * 图例文案：`MA7 12.34`。
@@ -291,50 +303,168 @@ export interface MaReferenceLine {
 }
 
 /**
- * 构建实时分时价格图：
+ * 构建实时分时价格图（同花顺风格）：
  * - 价格曲线沿用主看板的 241 槽折叠时间轴（午休折叠、缺失留 null）
- * - 7/15/55/233 日均线在单个交易日内是固定值，画成水平虚线参考线而不是曲线
- * - 昨收画一条灰色点线基准
+ * - 均价线（VWAP = 累计成交额 / 累计成交量）以黄色曲线叠加
+ * - 同花顺乖离线：红线=均价/0.98848（红、粗 2），绿线=均价*0.98848（绿、粗 2）；
+ *   CROSS(红线,最新) 画向下卖出箭头，CROSS(最新,绿线) 画向上买入箭头
+ * - 上下限：个股按板块上限 ±10% / ±20% / ±30%（含主板 ST 5%），实际波动较小时以 5% 一档自动收缩
+ *   （≤5% 展示 ±5%，>5% 且 ≤10% 展示 ±10%，以此类推至板块上限）；昨收为 0 轴；
+ *   指数没有涨跌限制，不启用固定涨跌幅区间，沿用原自适应 scale
+ * - 实时分时的日线均线不再画成水平线，改为在图表上方用文字展示（由 IntradayView 渲染）
  */
 export function buildIntradayLineOption(params: {
   xLabels: readonly string[];
   priceSeries: ReadonlyArray<number | null>;
   priceSeriesName: string;
-  maReferences: readonly MaReferenceLine[];
   preClose: number | null;
   name: string;
   lunchSlot: number;
   finalSlot: number;
+  /** 分时均价线（VWAP）241 槽，可省略 */
+  averageSeries?: ReadonlyArray<number | null>;
+  /** 涨跌停幅度（%）：个股按板块传入；指数/聚合口径传 null，保持原自适应 scale（不固定涨跌区间） */
+  priceLimitPct?: number | null;
 }): EChartsCoreOption {
-  const { xLabels, priceSeries, priceSeriesName, maReferences, preClose, name } = params;
+  const { xLabels, priceSeries, priceSeriesName, preClose, name, averageSeries } = params;
   const safeName = escapeHtml(name || '');
+  const validPreClose = preClose !== null && Number.isFinite(preClose) && preClose > 0;
+
+  const bounds = resolveIntradayAxisBounds({
+    preClose,
+    priceLimitPct: params.priceLimitPct ?? null,
+    priceSeries,
+    averageSeries,
+  });
+  const hasAverage =
+    averageSeries?.some((v) => v !== null && Number.isFinite(v) && v > 0) ?? false;
+  const band = hasAverage && averageSeries ? buildIntradayBandSeries(averageSeries) : null;
+  const bandSignals = band
+    ? buildIntradayBandSignals({
+        priceSeries,
+        upperSeries: band.upper,
+        lowerSeries: band.lower,
+      })
+    : [];
 
   const validPrices = priceSeries.filter(
     (v): v is number => v !== null && Number.isFinite(v) && v > 0
   );
   const hasPrice = validPrices.length > 0;
 
+  const toneToken = (value: number): string => {
+    if (value > 1e-9) return 'up';
+    if (value < -1e-9) return 'down';
+    return 'flat';
+  };
+  const axisRich = {
+    up: { color: '#ff7b72' },
+    down: { color: '#56d364' },
+    flat: { color: '#8b949e' },
+  };
+
   const markLineData: Array<Record<string, unknown>> = [];
-  for (const ref of maReferences) {
-    markLineData.push({
-      yAxis: ref.value,
-      name: `MA${ref.window}`,
-      lineStyle: { color: maColor(ref.window), type: 'dashed', width: 1 },
-      label: {
-        formatter: `MA${ref.window} ${formatPrice(ref.value)}`,
-        position: 'insideEndTop',
-        color: maColor(ref.window),
-        fontSize: 10,
-      },
-    });
-  }
-  if (preClose !== null && Number.isFinite(preClose) && preClose > 0) {
+  if (validPreClose && preClose !== null) {
     markLineData.push({
       yAxis: preClose,
       name: '昨收',
       lineStyle: { color: '#8b949e', type: 'dotted', width: 1 },
-      label: { formatter: `昨收 ${formatPrice(preClose)}`, position: 'insideStartTop', color: '#8b949e', fontSize: 10 },
+      label: {
+        formatter: `昨收 ${formatPrice(preClose)}`,
+        position: 'insideStartTop',
+        color: '#8b949e',
+        fontSize: 10,
+      },
     });
+  }
+
+  const priceLineSeries: Record<string, unknown> = {
+    name: priceSeriesName,
+    type: 'line',
+    data: [...priceSeries],
+    smooth: false,
+    symbol: 'none',
+    connectNulls: false,
+    lineStyle: { width: 1.4, color: '#58a6ff' },
+    itemStyle: { color: '#58a6ff' },
+    areaStyle: hasPrice ? { color: 'rgba(88,166,255,0.08)' } : undefined,
+    markLine:
+      markLineData.length > 0 ? { symbol: 'none', silent: true, data: markLineData } : undefined,
+  };
+  const seriesList: Array<Record<string, unknown>> = [priceLineSeries];
+  if (hasAverage && averageSeries) {
+    seriesList.push({
+      name: '均价',
+      type: 'line',
+      data: [...averageSeries],
+      smooth: false,
+      symbol: 'none',
+      showSymbol: false,
+      connectNulls: false,
+      lineStyle: { width: 1.1, color: INTRADAY_AVERAGE_COLOR },
+      itemStyle: { color: INTRADAY_AVERAGE_COLOR },
+      z: 3,
+    });
+  }
+  if (band) {
+    seriesList.push({
+      name: '红线',
+      type: 'line',
+      data: [...band.upper],
+      smooth: false,
+      symbol: 'none',
+      showSymbol: false,
+      connectNulls: false,
+      lineStyle: { width: 2, color: INTRADAY_UPPER_BAND_COLOR },
+      itemStyle: { color: INTRADAY_UPPER_BAND_COLOR },
+      z: 4,
+    });
+    seriesList.push({
+      name: '绿线',
+      type: 'line',
+      data: [...band.lower],
+      smooth: false,
+      symbol: 'none',
+      showSymbol: false,
+      connectNulls: false,
+      lineStyle: { width: 2, color: INTRADAY_LOWER_BAND_COLOR },
+      itemStyle: { color: INTRADAY_LOWER_BAND_COLOR },
+      z: 4,
+    });
+  }
+  if (bandSignals.length > 0) {
+    const buySignals = bandSignals.filter((signal) => signal.kind === 'buy');
+    const sellSignals = bandSignals.filter((signal) => signal.kind === 'sell');
+    if (buySignals.length > 0) {
+      seriesList.push({
+        name: '买入信号',
+        type: 'scatter',
+        silent: true,
+        symbol: 'arrow',
+        symbolRotate: 0,
+        symbolSize: 11,
+        itemStyle: { color: INTRADAY_BUY_ARROW_COLOR },
+        z: 6,
+        data: buySignals.map((signal) => ({
+          value: [xLabels[signal.index] ?? signal.index, signal.value],
+        })),
+      });
+    }
+    if (sellSignals.length > 0) {
+      seriesList.push({
+        name: '卖出信号',
+        type: 'scatter',
+        silent: true,
+        symbol: 'arrow',
+        symbolRotate: 180,
+        symbolSize: 11,
+        itemStyle: { color: INTRADAY_SELL_ARROW_COLOR },
+        z: 6,
+        data: sellSignals.map((signal) => ({
+          value: [xLabels[signal.index] ?? signal.index, signal.value],
+        })),
+      });
+    }
   }
 
   return {
@@ -351,6 +481,7 @@ export function buildIntradayLineOption(params: {
         const first = items[0] as { dataIndex?: number; value?: unknown } | undefined;
         const idx = typeof first?.dataIndex === 'number' ? first.dataIndex : -1;
         const price = idx >= 0 ? priceSeries[idx] : null;
+        const average = idx >= 0 && averageSeries ? averageSeries[idx] : null;
         const label = idx >= 0 ? (xLabels[idx] ?? '') : '';
         const priceText =
           price !== null && Number.isFinite(price) ? formatPrice(price) : '—';
@@ -359,18 +490,39 @@ export function buildIntradayLineOption(params: {
         if (
           price !== null &&
           Number.isFinite(price) &&
-          preClose !== null &&
-          Number.isFinite(preClose) &&
-          preClose > 0
+          validPreClose &&
+          preClose !== null
         ) {
           const pct = ((price - preClose) / preClose) * 100;
           const color = getSignedToneColor(pct);
           pctSuffix = ` <span style="color:${color};font-weight:700;">${formatSignedPct(pct, 2)}</span>`;
         }
+        let averageLine = '';
+        if (average !== null && average !== undefined && Number.isFinite(average)) {
+          let averagePctSuffix = '';
+          if (validPreClose && preClose !== null) {
+            const avgPct = ((average - preClose) / preClose) * 100;
+            averagePctSuffix = ` <span style="color:${getSignedToneColor(avgPct)};font-weight:700;">${formatSignedPct(avgPct, 2)}</span>`;
+          }
+          averageLine = `<div style="color:${INTRADAY_AVERAGE_COLOR}">均价: ${formatPrice(average)}${averagePctSuffix}</div>`;
+        }
+        let bandLines = '';
+        if (band && idx >= 0) {
+          const upper = band.upper[idx];
+          const lower = band.lower[idx];
+          if (upper !== null && upper !== undefined && Number.isFinite(upper)) {
+            bandLines += `<div style="color:${INTRADAY_UPPER_BAND_COLOR}">红线: ${formatPrice(upper)}</div>`;
+          }
+          if (lower !== null && lower !== undefined && Number.isFinite(lower)) {
+            bandLines += `<div style="color:${INTRADAY_LOWER_BAND_COLOR}">绿线: ${formatPrice(lower)}</div>`;
+          }
+        }
         return (
           `<div style="font-weight:600;margin-bottom:4px">${safeName} · 实时分时</div>` +
           `<div style="color:#8b949e">${escapeHtml(label)}</div>` +
-          `<div>${escapeHtml(priceSeriesName)}: ${priceText}${pctSuffix}</div>`
+          `<div>${escapeHtml(priceSeriesName)}: ${priceText}${pctSuffix}</div>` +
+          averageLine +
+          bandLines
         );
       },
     },
@@ -397,21 +549,43 @@ export function buildIntradayLineOption(params: {
     ],
     yAxis: [
       {
-        scale: true,
+        // 个股按板块固定 ±10/20/30，0 轴即昨收，固定 4 等分保证中心刻度落在昨收；指数无固定区间时保持 scale 自适应
+        min: bounds ? bounds.priceMin : undefined,
+        max: bounds ? bounds.priceMax : undefined,
+        interval: bounds ? (bounds.priceMax - bounds.priceMin) / 4 : undefined,
+        scale: bounds ? false : true,
         position: 'left',
         axisLine: { show: false },
-        axisLabel: { color: '#8b949e', fontSize: 10, formatter: (v: number) => formatPrice(v) },
+        axisLabel: {
+          color: '#8b949e',
+          fontSize: 10,
+          rich: axisRich,
+          formatter: (v: number) => {
+            const text = formatPrice(v);
+            if (!bounds) return text;
+            const pct = validPreClose && preClose !== null ? ((v - preClose) / preClose) * 100 : 0;
+            return `{${toneToken(pct)}|${text}}`;
+          },
+        },
         splitLine: { lineStyle: { color: 'rgba(139,148,158,0.12)' } },
       },
       {
-        scale: true,
+        min: bounds ? bounds.pctMin : undefined,
+        max: bounds ? bounds.pctMax : undefined,
+        interval: bounds ? (bounds.pctMax - bounds.pctMin) / 4 : undefined,
+        scale: bounds ? false : true,
         position: 'right',
         axisLine: { show: false },
         axisLabel: {
           color: '#8b949e',
           fontSize: 10,
+          rich: axisRich,
           formatter: (v: number) => {
-            if (preClose === null || !Number.isFinite(preClose) || preClose <= 0) {
+            if (bounds) {
+              const text = `${v > 0 ? '+' : ''}${v.toFixed(2)}%`;
+              return `{${toneToken(v)}|${text}}`;
+            }
+            if (!validPreClose || preClose === null) {
               return formatPrice(v);
             }
             const pct = ((v - preClose) / preClose) * 100;
@@ -421,19 +595,6 @@ export function buildIntradayLineOption(params: {
         splitLine: { show: false },
       },
     ],
-    series: [
-      {
-        name: priceSeriesName,
-        type: 'line',
-        data: [...priceSeries],
-        smooth: false,
-        symbol: 'none',
-        connectNulls: false,
-        lineStyle: { width: 1.4, color: '#58a6ff' },
-        itemStyle: { color: '#58a6ff' },
-        areaStyle: hasPrice ? { color: 'rgba(88,166,255,0.08)' } : undefined,
-        markLine: markLineData.length > 0 ? { symbol: 'none', silent: true, data: markLineData } : undefined,
-      },
-    ],
+    series: seriesList,
   } as EChartsCoreOption;
 }

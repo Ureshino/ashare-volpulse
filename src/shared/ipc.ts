@@ -17,7 +17,8 @@ import type {
   WatchlistItemRow,
   WatchlistUpdateInput,
 } from './types';
-import type { KlineRequest, KlineResponse } from './kline';
+import type { KlineRequest, KlineResponse, MultiKlineRequest, MultiKlineResponse } from './kline';
+import type { EtfTSignal } from '../core/etfTStrategy';
 
 /** 主进程与渲染进程共享 IPC 通道定义 */
 export const IPC_CHANNELS = {
@@ -37,6 +38,9 @@ export const IPC_CHANNELS = {
   ALERT_SIMULATE: 'alert:simulate',
   TICKER_SEARCH: 'ticker:search',
   KLINE_GET: 'kline:get',
+  KLINE_GET_MULTI: 'kline:get-multi',
+  STRATEGY_GET_ETF_T_SIGNALS: 'strategy:get-etf-t-signals',
+  STRATEGY_GET_ETF_T_SUMMARY: 'strategy:get-etf-t-summary',
   MONITOR_GET_CONFIG: 'monitor:get-config',
   MONITOR_UPDATE_CONFIG: 'monitor:update-config',
   MONITOR_CONFIG_UPDATED: 'monitor:config-updated',
@@ -73,6 +77,9 @@ export interface PreloadApi {
   refreshMarketNow(): Promise<MarketDashboardState | null>;
   searchTickers(keyword: string, limit?: number): Promise<TickerSearchResult[]>;
   getKline(request: KlineRequest): Promise<KlineResponse>;
+  getMultiKline(request: MultiKlineRequest): Promise<MultiKlineResponse>;
+  getEtfTSignals(): Promise<EtfTSignal[]>;
+  getEtfTSummary(): Promise<{ tradeCount: number; totalReturn: number; winRate: number | null; maxDrawdown: number; averageReturn: number | null }>;
   getMonitorConfig(): Promise<MonitorConfig>;
   updateMonitorConfig(patch: Partial<MonitorConfig>): Promise<MonitorConfig>;
   getWatchlist(): Promise<WatchlistItemRow[]>;

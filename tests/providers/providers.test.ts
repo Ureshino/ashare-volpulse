@@ -148,6 +148,27 @@ describe('TencentProvider parsers & HTTP', () => {
     expect(sz.volumeShares).toBe(59_066_319_600);
   });
 
+  it('treats Tencent volume as shares already for STAR market stocks (688/689), hands×100 elsewhere', () => {
+    const sample = buildTencentLine({
+      txCode: 'sh688981',
+      name: '中芯国际',
+      code: '688981',
+      price: '111.16',
+      prevClose: '110.90',
+      open: '111.62',
+      volHands: '8730107',
+      timeStr: '20261124150000',
+      changeAmt: '0.26',
+      changePct: '0.23',
+      high: '112.00',
+      low: '110.00',
+      f35: '111.16/8730107/965937292',
+      f37Wan: '96594',
+    });
+    const map = parseTencentSnapshotResponse(sample);
+    expect(map.get('688981.SH')?.volumeShares).toBe(8_730_107);
+  });
+
   it('cleans day/query intraday bars: extracts 0930 auction, drops 1300 duplicate & >1500 after-hours, never zero-fills gaps', () => {
     const payload = {
       data: {
@@ -187,6 +208,28 @@ describe('TencentProvider parsers & HTTP', () => {
     expect(day.bars[0].cumVolume).toBe(176_300);
     // 验证收盘精确为 1500，不含 1530 盘后额
     expect(day.bars[day.bars.length - 1].cumTurnover).toBe(6_214_192_454);
+  });
+
+  it('keeps day/query volume in shares for STAR market stocks (no ×100)', () => {
+    const payload = {
+      data: {
+        sh688981: {
+          data: [
+            {
+              date: '20261124',
+              prec: '110.90',
+              data: [
+                '0930 111.62 121315 13541180.00',
+                '0931 111.39 701373 78271813.00',
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const days = parseTencentIntradayResponse(payload, '688981.SH', 1);
+    expect(days).toHaveLength(1);
+    expect(days[0].bars[0].cumVolume).toBe(701_373);
   });
 
   it('parses smartbox search response and filters to A-share stocks, exchange ETFs/LOFs, and indices while excluding OTC funds', () => {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { KlinePeriod, KlineResponse, MinuteKlinePeriod } from '../../../shared/kline';
+import type { KlinePeriod, KlineResponse, MinuteKlinePeriod, MultiKlineResponse } from '../../../shared/kline';
 import {
   DEFAULT_MINUTE_KLINE_PERIOD,
   buildKlineMaSeries,
@@ -7,6 +7,8 @@ import {
   pickIntradayMaSeries,
 } from '../../../shared/kline';
 import type { CollectorStatus, SymbolEnergySnapshot } from '../../../shared/types';
+import { detectPriceVolumeDivergence, evaluateMultiPeriodResonance } from '../../../core/priceVolumeAnalysis';
+import { evaluateEtfTSignal } from '../../../core/etfTStrategy';
 import {
   formatClockTime,
   formatPrice,
@@ -14,14 +16,21 @@ import {
   getSignedToneClass,
 } from '../utils/format';
 import { KlineChart } from './KlineChart';
-import { buildCandlestickOption, buildIntradayLineOption } from './klineOption';
+import {
+  INTRADAY_AVERAGE_COLOR,
+  buildCandlestickOption,
+  buildIntradayLineOption,
+  maColor,
+} from './klineOption';
 import {
   INTRADAY_FINAL_SLOT,
   INTRADAY_LUNCH_SLOT,
   INTRADAY_X_LABELS,
+  buildIntradayAverageSeries,
   buildIntradayPriceSeries,
   buildMaReferences,
   lastPositiveValue,
+  resolvePriceLimitPct,
   resolveAutoRefreshIntervalMs,
   resolveChartHeaderQuote,
   resolveKlineRefreshIntervalMs,
@@ -68,6 +77,7 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
 
   const [dayState, setDayState] = useState<KlineState>(EMPTY_KLINE_STATE);
   const [minuteState, setMinuteState] = useState<KlineState>(EMPTY_KLINE_STATE);
+  const [multiPeriodData, setMultiPeriodData] = useState<MultiKlineResponse>({});
 
   /** 记录最近一次请求的标识，避免切股票/切周期时旧响应覆盖新数据 */
   const dayRequestRef = useRef(0);
@@ -139,6 +149,31 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
     void fetchMinute(symbol, minutePeriod);
   }, [mode, minutePeriod, symbol, fetchMinute]);
 
+  useEffect(() => {
+    if (!isKlineSymbol(symbol)) {
+      setMultiPeriodData({});
+      return;
+    }
+    let active = true;
+    void window.api.getMultiKline({ symbol, periods: ['day', 'm5', 'm15', 'm30', 'm60'] })
+      .then((result) => { if (active) setMultiPeriodData(result); })
+      .catch(() => { if (active) setMultiPeriodData({}); });
+    return () => { active = false; };
+  }, [symbol]);
+
+  const refreshMultiPeriod = useCallback(async (targetSymbol: string) => {
+    if (!isKlineSymbol(targetSymbol)) return;
+    try {
+      const result = await window.api.getMultiKline({
+        symbol: targetSymbol,
+        periods: ['day', 'm5', 'm15', 'm30', 'm60'],
+      });
+      setMultiPeriodData(result);
+    } catch {
+      // 保留上一份多周期数据，避免短暂网络抖动清空分析面板
+    }
+  }, []);
+
   /**
    * 自动刷新：与「分时能量」同一节拍。
    * 分时能量的曲线由主进程调度器按 pollingIntervalSec（默认 3s，失败退避至多 30s）
@@ -156,6 +191,7 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
 
     const periodMs = resolveKlineRefreshIntervalMs(autoRefreshIntervalMs, mode);
     const timer = window.setInterval(() => {
+      void refreshMultiPeriod(symbol);
       if (mode === 'minute') {
         void fetchMinute(symbol, minutePeriod, { silent: true });
         return;
@@ -174,6 +210,7 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
     autoRefreshIntervalMs,
     fetchDay,
     fetchMinute,
+    refreshMultiPeriod,
   ]);
 
   const dayMaSeries = useMemo(() => {
@@ -187,6 +224,24 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
   }, [minuteState.data]);
 
   const intradayPriceSeries = useMemo(() => buildIntradayPriceSeries(snapshot), [snapshot]);
+  // 涨跌停幅度按板块区分：主板 10% / 创业板与科创板 20% / 北交所 30%，指数返回 null 保持原自适应 scale
+  const snapshotIsIndex = snapshot?.isIndex ?? false;
+  const priceLimitPct = useMemo(
+    () => resolvePriceLimitPct(symbol, displayName, snapshotIsIndex),
+    [symbol, displayName, snapshotIsIndex]
+  );
+  // 指数/聚合口径只保留价格与昨收 0 轴：不叠加黄色均价线、红线/绿线乖离线及买卖箭头
+  const intradayAverageSeries = useMemo(
+    () =>
+      priceLimitPct === null
+        ? []
+        : buildIntradayAverageSeries(snapshot),
+    [snapshot, priceLimitPct]
+  );
+  const intradayAveragePrice = useMemo(
+    () => lastPositiveValue(intradayAverageSeries),
+    [intradayAverageSeries]
+  );
 
   // 分时图只取 7/15/55/233 四条参考线：一天只有一条价格曲线，
   // 6 条水平虚线会把标签压在一起，20/60 日线留在日K 与分钟K 的曲线上看
@@ -204,20 +259,20 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
       ? quotePrevClose
       : (dayState.data?.preClose ?? null);
   const latestPrice = quote?.price ?? null;
-
   const intradayOption = useMemo(
     () =>
       buildIntradayLineOption({
         xLabels: INTRADAY_X_LABELS,
         priceSeries: intradayPriceSeries,
+        averageSeries: intradayAverageSeries,
+        priceLimitPct,
         priceSeriesName: displayName || '价格',
-        maReferences,
         preClose,
         name: displayName,
         lunchSlot: INTRADAY_LUNCH_SLOT,
         finalSlot: INTRADAY_FINAL_SLOT,
       }),
-    [intradayPriceSeries, maReferences, preClose, displayName]
+    [intradayPriceSeries, intradayAverageSeries, priceLimitPct, preClose, displayName]
   );
 
   const dayOption = useMemo(
@@ -269,6 +324,21 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
   };
 
   const refreshDisabled = activeState.loading || !isKlineSymbol(symbol);
+  const analysis = useMemo(() => {
+    const periods = new Map<KlinePeriod, readonly import('../../../shared/kline').KlineBarRow[]>();
+    for (const [period, result] of Object.entries(multiPeriodData) as Array<[KlinePeriod, KlineResponse]>) {
+      if (result) periods.set(period, result.bars);
+    }
+    if (dayState.data) periods.set('day', dayState.data.bars);
+    if (minuteState.data) periods.set(minutePeriod, minuteState.data.bars);
+    const divergence = detectPriceVolumeDivergence(activeState.data?.bars ?? []);
+    const bars = activeState.data?.bars ?? [];
+    const volume = bars.reduce((s, b) => s + (b.volume ?? 0), 0);
+    const vwap = volume > 0 ? bars.reduce((s, b) => s + ((b.high + b.low + b.close) / 3) * (b.volume ?? 0), 0) / volume : null;
+    const isEtf = /^(15|16|51|56|58|159|588)\d{3}\.(SH|SZ)$/.test(symbol);
+    const signal = evaluateEtfTSignal({ symbol, minuteIndex: snapshot?.metrics?.minuteIndex ?? 0, price: snapshot?.quote?.price ?? 0, vwap, priceReturn5Pct: null, ownVolumeMultiple: snapshot?.metrics?.windowMultiple ?? null, marketProjectedSlope5: null, marketRatioPct: snapshot?.metrics?.cumRatioPct ?? null, state: 'IDLE', availableShares: 1, isEtf });
+    return { divergence, resonance: evaluateMultiPeriodResonance(periods), signal };
+  }, [activeState.data, dayState.data, minuteState.data, minutePeriod, multiPeriodData]);
 
   return (
     <div className="intraday-view">
@@ -326,13 +396,38 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
         </div>
 
         {mode === 'intraday' && (
+          <div
+            className="intraday-avg-line"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '12px',
+              padding: '0 2px 4px',
+              fontSize: '11px',
+              fontWeight: 600,
+            }}
+          >
+            {priceLimitPct !== null && (
+              <span style={{ color: INTRADAY_AVERAGE_COLOR }}>
+                均价 {intradayAveragePrice !== null ? formatPrice(intradayAveragePrice, symbol) : '—'}
+              </span>
+            )}
+            {maReferences.map((ref) => (
+              <span key={ref.window} style={{ color: maColor(ref.window) }}>
+                MA{ref.window} {formatPrice(ref.value, symbol)}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {mode === 'intraday' && (
           <KlineChart
             option={intradayOption}
             hasData={intradayPriceSeries.some((value) => value !== null)}
             emptyReason={
               isKlineSymbol(symbol)
                 ? '当前标的尚无可用分时成交价，未用 0 填充'
-                : '沪深两市为聚合口径，没有逐笔分时价，请在下方选择指数或自选股'
+                : '沪深两市为聚合口径，没有逐笔分时价，请在上方选择指数或自选股'
             }
           />
         )}
@@ -357,7 +452,9 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
               ? `分钟K · ${klinePeriodLabel(minutePeriod)}`
               : mode === 'day'
                 ? '日K · 前复权'
-                : '实时分时 · 均线为水平参考线'}
+                : priceLimitPct !== null
+                  ? `实时分时 · 均价线 · 涨跌停 ±${priceLimitPct}%`
+                  : '实时分时'}
           </span>
           <span className={autoRefreshEnabled ? undefined : 'muted-mono'}>
             {autoRefreshEnabled && autoRefreshIntervalMs !== null
@@ -388,6 +485,33 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
           {!activeState.error && activeState.data?.degraded && (
             <span className="tone-warn">降级：{activeState.data.degradedReason ?? '暂无数据'}</span>
           )}
+        </div>
+      </section>
+      <section className="panel-card compact-card analysis-card">
+        <div className="detail-symbol-head">
+          <strong>量价与多周期分析</strong>
+          <span className="muted-mono">基于当前已加载 K 线</span>
+        </div>
+        <div className="analysis-grid">
+          <div>
+            <span className="muted-mono">量价背离</span>
+            <strong className={analysis.divergence.type === 'NONE' ? 'tone-flat' : analysis.divergence.type === 'UNAVAILABLE' ? 'tone-warn' : 'tone-warn'}>
+              {analysis.divergence.message}
+            </strong>
+            {analysis.divergence.priceChangePct !== null && analysis.divergence.volumeChangePct !== null && (
+              <span className="muted-mono">价格 {formatSignedPct(analysis.divergence.priceChangePct, 2)} · 成交量 {formatSignedPct(analysis.divergence.volumeChangePct, 2)}</span>
+            )}
+          </div>
+          <div>
+            <span className="muted-mono">ETF 做T研究</span>
+            <strong className={analysis.signal.direction ? 'tone-up' : 'tone-warn'}>{analysis.signal.direction ? `候选${analysis.signal.direction === 'LONG_T' ? '正T' : '反T'}` : analysis.signal.blockedReason ?? '条件未满足'}</strong>
+            <span className="muted-mono">{analysis.signal.reasons.join(' · ') || (analysis.signal.symbol ? '仅研究模式，不自动下单' : '')}</span>
+          </div>
+          <div>
+            <span className="muted-mono">多周期共振</span>
+            <strong className={analysis.resonance.direction === 'BULLISH' ? 'tone-up' : analysis.resonance.direction === 'BEARISH' ? 'tone-down' : 'tone-warn'}>{analysis.resonance.message}</strong>
+            <span className="muted-mono">{analysis.resonance.periods.map((p) => `${klinePeriodLabel(p.period)}:${p.trend === 'UP' ? '↑' : p.trend === 'DOWN' ? '↓' : p.trend === 'FLAT' ? '→' : '—'}`).join('  ') || '暂无周期数据'}</span>
+          </div>
         </div>
       </section>
     </div>

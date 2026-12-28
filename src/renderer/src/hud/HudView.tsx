@@ -199,8 +199,8 @@ export function HudContent({
           {/* 极简核心：沪深总成交 */}
           <div
             className="hud-hero hud-hero-minimal no-drag"
-            onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'chart' })}
-            title="点击展开两市分时能量对比图"
+            onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'intraday' })}
+            title="点击展开实时能量看板（分时线）"
           >
             <div className="hud-hero-top">
               <span className="hud-hero-label">沪深总成交</span>
@@ -256,8 +256,8 @@ export function HudContent({
                   <div
                     key={item.symbol}
                     className="hud-quote-row hud-quote-row-minimal"
-                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
-                    title={`点击查看 ${item.name} (${item.symbol}) 分时能量图`}
+                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'intraday' })}
+                    title={`点击查看 ${item.name} (${item.symbol}) 实时分时图`}
                   >
                     <div className="hud-quote-name">
                       <span className="quote-title">{item.name}</span>
@@ -346,7 +346,7 @@ export function HudContent({
               type="button"
               className="icon-btn"
               title="展开详情浮层"
-              onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'chart' })}
+              onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'intraday' })}
             >
               详
             </button>
@@ -424,8 +424,8 @@ export function HudContent({
         {/* 核心 Hero 区：沪深两市总成交额 + 同比 + 预测全天 + 趋势斜率脉冲 */}
         <div
           className="hud-hero no-drag"
-          onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'chart' })}
-          title="点击展开两市分时能量对比图"
+          onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'intraday' })}
+          title="点击展开实时能量看板（分时线）"
         >
           <div className="hud-hero-top">
             <span className="hud-hero-label">沪深两市总成交额（沪+深，不含北证）</span>
@@ -474,8 +474,8 @@ export function HudContent({
                   <div
                     key={item.symbol}
                     className="hud-quote-row"
-                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
-                    title={`点击查看 ${item.name} 分时对比图`}
+                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'intraday' })}
+                    title={`点击查看 ${item.name} 实时分时图`}
                   >
                     <div className="hud-quote-name">
                       <span className="quote-title">{item.name}</span>
@@ -536,8 +536,8 @@ export function HudContent({
                     <div
                       key={item.symbol}
                       className="hud-quote-row"
-                      onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
-                      title={`点击查看 ${item.name} (${item.symbol}) 分时能量图`}
+                      onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'intraday' })}
+                      title={`点击查看 ${item.name} (${item.symbol}) 实时分时图`}
                     >
                       <div className="hud-quote-name">
                         <span className="quote-title">{item.name}</span>

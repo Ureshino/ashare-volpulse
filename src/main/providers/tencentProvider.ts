@@ -31,6 +31,18 @@ function unescapeUnicode(raw: string): string {
 }
 
 /**
+ * 腾讯成交量单位换算为「股」。
+ * 主板/ETF/指数返回「手」，需 ×100；科创板个股（688/689）返回「股」，无需再乘。
+ * 实测：sh688981 快照 parts[6]=8730107（股）、成交额 9.66 亿、价格 111.16 → 8730107×111≈9.7 亿。
+ */
+function toTencentVolumeShares(rawVolume: number, symbol: string): number {
+  if (!Number.isFinite(rawVolume) || rawVolume < 0) return 0;
+  const ticker = symbol.trim().toUpperCase().split('.')[0] ?? '';
+  const alreadyShares = ticker.startsWith('688') || ticker.startsWith('689');
+  return rawVolume * (alreadyShares ? 1 : 100);
+}
+
+/**
  * 解析腾讯批量实时快照响应（GB18030 解码后的文本）。
  * 严格对齐 docs/DATA_SOURCES.md §4.1 A：
  * - 成交额首选 parts[35] 第三段（精确到元，×1），缺失时回退 parts[37] × 10000（万元 → 元）
@@ -91,7 +103,7 @@ export function parseTencentSnapshotResponse(text: string): Map<string, QuoteSna
       low: Number.isFinite(low) ? low : price,
       changeAmt: Number.isFinite(changeAmt) ? changeAmt : 0,
       changePct: Number.isFinite(changePct) ? changePct : 0,
-      volumeShares: Number.isFinite(volumeHands) && volumeHands >= 0 ? volumeHands * 100 : 0,
+      volumeShares: toTencentVolumeShares(volumeHands, symbol),
       turnover,
       tradeDate: parsedTime.tradeDate,
       timestampMs: parsedTime.timestampMs,
@@ -206,7 +218,7 @@ export function parseTencentIntradayResponse(
         minuteIndex: entry.minuteIndex,
         minuteStr: minuteIndexToLabel(entry.minuteIndex),
         price: entry.price,
-        cumVolume: Math.max(0, entry.cumVolHands) * 100,
+        cumVolume: toTencentVolumeShares(entry.cumVolHands, symbol),
         cumTurnover: entry.cumTurnover,
         barTurnover,
         source: 'tencent',

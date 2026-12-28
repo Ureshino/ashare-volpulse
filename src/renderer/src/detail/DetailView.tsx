@@ -10,6 +10,7 @@ import type {
   MonitorConfig,
   WatchlistItemRow,
 } from '../../../shared/types';
+import type { EtfTSignal } from '../../../core/etfTStrategy';
 import {
   formatClockTime,
   formatPhaseLabel,
@@ -37,8 +38,10 @@ export function DetailView() {
   const [monitorConfig, setMonitorConfig] = useState<MonitorConfig | null>(null);
   const [watchlistRows, setWatchlistRows] = useState<WatchlistItemRow[]>([]);
   const [alerts, setAlerts] = useState<AlertEventRow[]>([]);
+  const [etfSignals, setEtfSignals] = useState<EtfTSignal[]>([]);
+  const [etfSummary, setEtfSummary] = useState<{ tradeCount: number; totalReturn: number; winRate: number | null; maxDrawdown: number; averageReturn: number | null } | null>(null);
   const [alertScope, setAlertScope] = useState<AlertHistoryScope>('today');
-  const [activeTab, setActiveTab] = useState<DetailTab>('chart');
+  const [activeTab, setActiveTab] = useState<DetailTab>('intraday');
   const [selectedSymbol, setSelectedSymbol] = useState<string>(MARKET_TOTAL_SYMBOL);
   const [bossKeyInput, setBossKeyInput] = useState<string>('Alt+Shift+A');
   const [bossKeyFeedback, setBossKeyFeedback] = useState<BossKeyStatus | null>(null);
@@ -129,6 +132,8 @@ export function DetailView() {
         lastReplayStepRef.current = -1;
       }
       setMarket(next);
+      if (next.status.replay?.active) void window.api.getEtfTSignals().then(setEtfSignals).catch(() => {});
+      if (next.status.replay?.active) void window.api.getEtfTSummary().then(setEtfSummary).catch(() => {});
     });
     const unsubShell = window.api.onShellStateUpdated((next) => applyShellState(next, false));
     const unsubMonitor = window.api.onMonitorConfigUpdated(setMonitorConfig);
@@ -223,8 +228,16 @@ export function DetailView() {
 
   const handleJumpToChart = (symbol: string) => {
     setSelectedSymbol(symbol);
-    setActiveTab('chart');
+    setActiveTab('intraday');
   };
+
+  // 分时线页签没有「沪深两市」聚合口径的逐笔价格：切到该页签（或从 HUD 默认进入）时
+  // 若仍停留在聚合口径，自动切到首个指数，避免打开即空图
+  useEffect(() => {
+    if (activeTab !== 'intraday' || selectedSymbol !== MARKET_TOTAL_SYMBOL) return;
+    const firstIndex = market?.indices[0]?.symbol;
+    if (firstIndex) setSelectedSymbol(firstIndex);
+  }, [activeTab, selectedSymbol, market]);
 
   const handleMarkAlertRead = useCallback(
     (id: number) => {
@@ -302,13 +315,15 @@ export function DetailView() {
   /** 标的切换胶囊：沪深两市 + 四大指数 + 全部自选股（分时能量页与分时线页共用） */
   const symbolPills = (
     <div className="symbol-pills">
-      <button
-        type="button"
-        className={`pill-btn ${selectedSymbol === MARKET_TOTAL_SYMBOL ? 'active' : ''}`}
-        onClick={() => setSelectedSymbol(MARKET_TOTAL_SYMBOL)}
-      >
-        沪深两市
-      </button>
+      {activeTab !== 'intraday' && (
+        <button
+          type="button"
+          className={`pill-btn ${selectedSymbol === MARKET_TOTAL_SYMBOL ? 'active' : ''}`}
+          onClick={() => setSelectedSymbol(MARKET_TOTAL_SYMBOL)}
+        >
+          沪深两市
+        </button>
+      )}
       {(market?.indices ?? []).map((idx) => (
         <button
           key={idx.symbol}
@@ -543,6 +558,25 @@ export function DetailView() {
               onJumpToChart={handleJumpToChart}
               onModalOpenChange={handleModalOpenChange}
             />
+          )}
+
+          {activeTab === 'intraday' && replay?.active && (
+            <section className="panel-card compact-card">
+              <div className="detail-symbol-head"><strong>ETF 做 T 策略信号</strong><span className="muted-mono">研究模式 · 最近 {Math.min(etfSignals.length, 20)} 条</span></div>
+              {etfSignals.length === 0 ? <div className="muted-mono">暂无策略信号</div> : <div className="strategy-signal-list">
+                {etfSignals.slice(-20).reverse().map((signal, index) => (
+                  <div className="strategy-signal-row" key={`${signal.symbol}-${signal.minuteIndex}-${index}`}>
+                    <span>{signal.symbol}</span><strong className={signal.direction === 'LONG_T' ? 'tone-up' : 'tone-down'}>{signal.direction === 'LONG_T' ? '正T' : '反T'}</strong><span>分钟 {signal.minuteIndex}</span><span>{signal.score}分</span><span className="muted-mono">{signal.reasons.join(' · ')}</span>
+                  </div>
+                ))}
+              </div>}
+              {etfSummary && <div className="metric-grid strategy-summary-grid">
+                <div className="metric-item"><div className="metric-label">模拟交易次数</div><div className="metric-value">{etfSummary.tradeCount}</div></div>
+                <div className="metric-item"><div className="metric-label">累计净收益</div><div className={`metric-value ${getSignedToneClass(etfSummary.totalReturn * 100)}`}>{formatSignedPct(etfSummary.totalReturn * 100, 2)}</div></div>
+                <div className="metric-item"><div className="metric-label">胜率</div><div className="metric-value">{etfSummary.winRate === null ? '—' : formatSignedPct(etfSummary.winRate * 100, 1)}</div></div>
+                <div className="metric-item"><div className="metric-label">最大回撤</div><div className="metric-value tone-down">{formatSignedPct(etfSummary.maxDrawdown * 100, 2)}</div></div>
+              </div>}
+            </section>
           )}
 
           {activeTab === 'alerts' && (

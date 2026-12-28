@@ -501,6 +501,13 @@ body,
   color: #56d364;
 }
 
+.tone-flat { color: var(--color-flat); }
+.analysis-card { margin-top: 8px; }
+.analysis-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.analysis-grid > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.strategy-signal-list { display: flex; flex-direction: column; gap: 5px; }
+.strategy-signal-row { display: grid; grid-template-columns: 90px 45px 70px 45px 1fr; gap: 8px; align-items: center; font-size: 11px; }
+
 .tone-warn {
   color: #f0c050;
 }

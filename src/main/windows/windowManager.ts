@@ -99,7 +99,7 @@ export class WindowManager {
   private detailWindow: BrowserWindow | null = null;
   private settings: DesktopShellSettings;
   private activeDetailSymbol = MARKET_TOTAL_SYMBOL;
-  private activeDetailTab: DetailTab = 'chart';
+  private activeDetailTab: DetailTab = 'intraday';
   private detailFocusSeq = 0;
   private hudReady = false;
   private hudDesiredVisible = true;
