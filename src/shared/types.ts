@@ -23,6 +23,30 @@ export type MarketPhaseType =
   | 'CLOSED_DAY';
 
 export type VolumeStateType = 'EXPANDING' | 'FLAT' | 'SHRINKING' | 'UNAVAILABLE';
+export type AlertEventType = 'VOLUME_SLOPE' | 'FUSION_BUY' | 'FUSION_SELL';
+export type FusionStrategyPreset = 'high_avg_ref' | 'same_freq';
+export type FusionMarketFilterMode = 'proj_rising' | 'not_shrinking_hard' | 'none';
+export type FusionOvernightGate = 'always' | 'above_vwap';
+export type FusionExitReason = 'STOP_LOSS' | 'ACT15_T2_VWAP_BREAK' | 'ACT15_T1_NO_NEW_HIGH' | 'ACT15_T3_VOL_STALL' | 'NEXT_DAY_FORCE_T1' | 'EOD_FORCE_T0' | 'EOD_GATE_EXIT';
+export interface FusionStrategyConfig {
+  enabled: boolean; popupWindowEnabled: boolean; preset: FusionStrategyPreset;
+  etfW: number; etfShrinkL: number; etfShrinkTh: number; etfExpandTh: number; etfTurnDelta: number; etfSpikeCap: number;
+  mktFilterMode: FusionMarketFilterMode; mktFilterTh: number; vwapProx: number; maxVwapDist: number; antiKnife: boolean;
+  sessionStartBar: number; sessionEndBar: number; rl2: boolean; rl2Band: number; rl2Shrink: number;
+  maxEntriesPerDay: number; d1Grace: number; d2Grace: number; vwapBuf: number; vwapConfirm: number; tWait: number;
+  pbPct: number; nearHighPct: number; brkEps: number; shrinkExitThresh: number; enableR1D2: boolean; r1D2Slope: number;
+  feeRate?: number; stopLoss: number; maxHoldDays: number; overnightGate: FusionOvernightGate; enforceLimits: boolean;
+}
+export interface FusionAlertMeta { action: 'BUY' | 'SELL'; preset: FusionStrategyPreset; triggerPrice: number; vwap: number | null; etfRoll5: number | null; mktProjJumpYi5: number | null; spreadPct?: number | null; exitReason: FusionExitReason | null; entryPrice: number | null; unrealizedPct?: number | null; stopLossPrice: number | null; limitBlocked: boolean; ruleSummary: string; invalidation: string; }
+export interface FusionSymbolLiveState { enabled: boolean; inPosition: boolean; entryDate: string | null; entryPrice: number | null; holdTradingDays: number; unrealizedPct: number | null; stopLossPrice: number | null; vwap: number | null; etfRoll5: number | null; entriesToday: number; lastSignalAction: 'BUY' | 'SELL' | null; lastSignalReason: string | null; pendingExitReason: FusionExitReason | null; statusHint: string; }
+export interface FusionPositionRow {
+  symbol: string; name: string; status: 'OPEN' | 'CLOSED'; entryDate: string | null; entryMinuteIndex: number | null; entryPrice: number | null;
+  entryDayMaxPrice: number | null; holdTradingDays: number; lastEvalDate: string | null; lastEvalMinuteIndex: number | null;
+  refHigh: number | null; seenPullback: boolean; troughSinceHigh: number | null; inSurge: boolean; surgeStartMinuteIndex: number | null;
+  surgeMaxPrice: number | null; surgeVolSum: number; surgeVolCount: number; seenAboveVwap: boolean; belowVwapCount: number;
+  pendingExitReason: FusionExitReason | null; entriesTodayDate: string | null; entriesTodayCount: number; updatedAt: number; source?: 'MANUAL' | 'AUTO';
+}
+export interface FusionTradeRow { id: number; symbol: string; name: string; action: 'BUY' | 'SELL'; tradeDate: string; minuteIndex: number | null; price: number; quantity: number; fee: number; pnl: number | null; reason: string; createdAt: number; }
 
 /** 标准化单标的实时快照（金额统一为人民币元，成交量统一为股） */
 export interface QuoteSnapshot {
@@ -249,6 +273,10 @@ export interface AlertEventInput {
   cumRatio: number;
   message: string;
   createdAt: number;
+  /** 事件类型。缺省表示传统量能告警，Fusion 事件使用独立元数据。 */
+  eventType?: AlertEventType;
+  fusionMeta?: FusionAlertMeta | null;
+  ruleKey?: string | null;
 }
 
 export interface AlertEventRow extends AlertEventInput {
@@ -280,7 +308,7 @@ export interface WindowSize {
 }
 
 /** 详情浮层页签 */
-export type DetailTab = 'chart' | 'intraday' | 'watchlist' | 'alerts' | 'settings';
+export type DetailTab = 'chart' | 'intraday' | 'fusion' | 'watchlist' | 'alerts' | 'settings';
 
 /** 打开详情浮层的可选参数 */
 export interface OpenDetailOptions {
@@ -371,6 +399,7 @@ export interface MonitorConfig {
   enabledCoreIndices: CoreIndexSymbol[];
   /** 设置中开启展示的可选扩展指数（上证50 / 沪深300 / 中证1000 / 科创50），默认为空（全部关闭） */
   enabledOptionalIndices: OptionalIndexSymbol[];
+  fusionStrategy?: FusionStrategyConfig;
 }
 
 /** 单只自选股自定义告警阈值覆写（序列化存入 watchlist.custom_thresholds_json） */
@@ -428,3 +457,7 @@ export interface BootstrapState {
   retention: DatabaseRetentionStats;
   secretStatus: SecretStatus;
 }
+
+export type FusionManualAction =
+  | { kind: 'buy'; symbol: string; price: number }
+  | { kind: 'close'; symbol: string; version: number };

@@ -108,6 +108,14 @@ export interface KlineRequest {
   forceRefresh?: boolean;
 }
 
+export interface MultiKlineRequest {
+  symbol: string;
+  periods?: KlinePeriod[];
+  forceRefresh?: boolean;
+}
+
+export type MultiKlineResponse = Partial<Record<KlinePeriod, KlineResponse>>;
+
 export interface KlineMaSeries {
   /** 均线窗口（交易日/交易周期根数） */
   window: number;

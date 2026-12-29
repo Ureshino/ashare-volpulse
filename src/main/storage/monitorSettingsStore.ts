@@ -9,6 +9,7 @@ import {
   normalizeEnabledOptionalIndices,
 } from '../../shared/constants';
 import type { AlertMatchModeType, MonitorConfig, SlopeWindowOption } from '../../shared/types';
+import type { FusionStrategyConfig } from '../../shared/types';
 import type { AppDatabase } from './database';
 
 export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
@@ -25,6 +26,13 @@ export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
   cooldownMinutes: 5,
   enabledCoreIndices: [...CORE_INDEX_SYMBOLS],
   enabledOptionalIndices: [],
+  fusionStrategy: {
+    enabled: false, popupWindowEnabled: true, preset: 'high_avg_ref', etfW: 5, etfShrinkL: 10, etfShrinkTh: 0.95, etfExpandTh: 1.35,
+    etfTurnDelta: 0.25, etfSpikeCap: 3.5, mktFilterMode: 'proj_rising', mktFilterTh: 0, vwapProx: 0.002, maxVwapDist: 0.015,
+    antiKnife: true, sessionStartBar: 14, sessionEndBar: 209, rl2: true, rl2Band: 0.0025, rl2Shrink: -0.1, maxEntriesPerDay: 1,
+    d1Grace: 15, d2Grace: 10, vwapBuf: 0.002, vwapConfirm: 5, tWait: 60, pbPct: 0.005, nearHighPct: 0.002, brkEps: 0.001,
+    shrinkExitThresh: 1, enableR1D2: false, r1D2Slope: -0.01, feeRate: 0.0004, stopLoss: -0.02, maxHoldDays: 1, overnightGate: 'always', enforceLimits: true,
+  } satisfies FusionStrategyConfig,
 };
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number, digits = 2): number {
@@ -107,6 +115,9 @@ export function sanitizeMonitorConfig(
     enabledOptionalIndices: Array.isArray(src.enabledOptionalIndices)
       ? normalizeEnabledOptionalIndices(src.enabledOptionalIndices)
       : normalizeEnabledOptionalIndices(base.enabledOptionalIndices),
+    fusionStrategy: src.fusionStrategy && typeof src.fusionStrategy === 'object'
+      ? { ...base.fusionStrategy, ...(src.fusionStrategy as Partial<FusionStrategyConfig>) } as FusionStrategyConfig
+      : base.fusionStrategy,
   };
 }
 

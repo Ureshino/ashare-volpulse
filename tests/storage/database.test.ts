@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AppDatabase } from '../../src/main/storage/database';
-import type { TradingDayRow } from '../../src/shared/types';
+import type { FusionPositionRow, TradingDayRow } from '../../src/shared/types';
 
 const tempDirs: string[] = [];
 
@@ -30,6 +30,21 @@ afterEach(() => {
 });
 
 describe('AppDatabase', () => {
+  it('persists and removes Fusion positions', () => {
+    const db = new AppDatabase(':memory:');
+    const row: FusionPositionRow = {
+      symbol: '588000.SH', name: '科创50ETF', status: 'OPEN', entryDate: '2026-12-01', entryMinuteIndex: 30,
+      entryPrice: 1.2, entryDayMaxPrice: 1.22, holdTradingDays: 0, lastEvalDate: '2026-12-01', lastEvalMinuteIndex: 30,
+      refHigh: 1.22, seenPullback: false, troughSinceHigh: 1.2, inSurge: true, surgeStartMinuteIndex: 30,
+      surgeMaxPrice: 1.22, surgeVolSum: 100, surgeVolCount: 1, seenAboveVwap: true, belowVwapCount: 0,
+      pendingExitReason: null, entriesTodayDate: '2026-12-01', entriesTodayCount: 1, updatedAt: 1,
+    };
+    db.upsertFusionPosition(row);
+    expect(db.getFusionPositions()).toEqual([row]);
+    db.deleteFusionPosition(row.symbol);
+    expect(db.getFusionPositions()).toEqual([]);
+    db.close();
+  });
   it('supports idempotent initialization without losing existing data', () => {
     const dbPath = createTempDbPath();
 
@@ -448,4 +463,26 @@ describe('AppDatabase', () => {
 
     db.close();
   });
+});
+
+import { recordFusion } from '../../src/main/storage/fusionManual';
+
+it('手动登记校验标的、价格、防重、重启恢复及平仓版本', () => {
+  const file = createTempDbPath();
+  const db = new AppDatabase(file);
+  const buy = { kind: 'buy', symbol: '588000.SH', price: 1.123 } as const;
+  expect(() => recordFusion(db, buy)).toThrow('自选股');
+  db.upsertWatchlistItem({ symbol: buy.symbol, name: 'ETF', sortOrder: 0, alertEnabled: true, customThresholdsJson: null });
+  for (const price of [NaN, Infinity, 0, -1]) expect(() => recordFusion(db, { ...buy, price })).toThrow();
+  const [row] = recordFusion(db, buy);
+  expect(row.entryPrice).toBe(1.123);
+  expect(() => recordFusion(db, buy)).toThrow('已有');
+  db.close();
+  const reopened = new AppDatabase(file);
+  expect(reopened.getFusionPositions()).toEqual([row]);
+  const close = { kind: 'close', symbol: buy.symbol, version: row.updatedAt } as const;
+  expect(recordFusion(reopened, close)[0].status).toBe('CLOSED');
+  expect(recordFusion(reopened, buy)[0].entriesTodayCount).toBe(2);
+  expect(() => recordFusion(reopened, close)).toThrow('变化');
+  reopened.close();
 });

@@ -501,6 +501,17 @@ body,
   color: #56d364;
 }
 
+.tone-flat { color: var(--color-flat); }
+.analysis-card { margin-top: 8px; }
+.analysis-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.analysis-grid > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.strategy-signal-list { display: flex; flex-direction: column; gap: 5px; }
+.strategy-signal-row { display: grid; grid-template-columns: 90px 45px 70px 45px 1fr; gap: 8px; align-items: center; font-size: 11px; }
+.fusion-popup { position: fixed; right: 16px; bottom: 16px; z-index: 1000; width: 320px; padding: 12px; border-radius: 10px; background: rgba(22,27,34,.97); border: 1px solid var(--color-warn); box-shadow: 0 8px 28px rgba(0,0,0,.45); }
+.fusion-popup.buy { border-color: var(--color-up); } .fusion-popup.sell { border-color: var(--color-down); }
+.fusion-popup-head { display:flex; justify-content:space-between; align-items:center; } .fusion-popup-head button { background:none; border:0; color:var(--text-secondary); font-size:18px; cursor:pointer; }
+.fusion-popup-symbol { margin-top:8px; font-weight:600; } .fusion-popup-reason { margin-top:6px; font-size:12px; } .fusion-popup-meta { margin-top:8px; color:var(--text-secondary); font-size:11px; }
+
 .tone-warn {
   color: #f0c050;
 }
@@ -1392,4 +1403,56 @@ body,
   background: var(--color-down-soft);
   border-color: rgba(46, 160, 67, 0.5);
   color: #56d364;
+}
+
+.fusion-manual { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0; }
+.fusion-manual select.text-input { width: 210px; }
+.fusion-manual input.text-input { width: 130px; }
+.fusion-alert-detail { padding: 6px 8px; margin: 4px 0; border-left: 2px solid var(--color-warn); background: rgba(210,153,34,.08); }
+.fusion-trade-row { display:grid; grid-template-columns:90px 170px 60px 80px 90px minmax(180px,1fr) 70px; gap:8px; padding:7px 0; border-bottom:1px solid var(--border-subtle); font-size:12px; align-items:center; }.fusion-trade-row > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.fusion-table { overflow:auto; min-width:760px; }
+.fusion-position-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:10px; }.fusion-position-card { display:flex; flex-direction:column; align-items:flex-start; gap:7px; padding:12px; text-align:left; color:var(--text-primary); background:var(--bg-card); border:1px solid var(--border-subtle); border-radius:8px; cursor:pointer; }.fusion-position-card:hover { border-color:var(--color-flat); }
+.fusion-table-head { color: var(--text-secondary); font-weight: 600; border-bottom-color: var(--border-strong); }
+
+.settings-layout { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 16px; align-items: start; }
+.settings-sidebar { position: sticky; top: 12px; display: flex; flex-direction: column; gap: 4px; padding: 8px; border: 1px solid var(--border-color); border-radius: 10px; background: var(--panel-bg); }
+.settings-nav-item { width: 100%; border: 0; border-radius: 7px; background: transparent; color: var(--text-secondary); text-align: left; padding: 10px 12px; font-size: 13px; cursor: pointer; }
+.settings-nav-item:hover { background: rgba(255,255,255,.05); color: var(--text-primary); }
+.settings-nav-item.active { background: var(--accent-bg, rgba(56,139,253,.18)); color: var(--text-primary); font-weight: 600; }
+.settings-content { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+@media (max-width: 760px) { .settings-layout { grid-template-columns: 1fr; } .settings-sidebar { position: static; flex-direction: row; overflow-x: auto; } .settings-nav-item { white-space: nowrap; width: auto; } }
+
+.quadrant-badge { font-weight: 700; border: 1px solid currentColor; }
+.quadrant-up { background: rgba(255, 77, 79, .22); color: #ff7b72; border-color: #ff7b72; }
+.quadrant-down { background: rgba(86, 211, 100, .22); color: #56d364; border-color: #56d364; }
+
+/* 四象限强弱标签。红涨绿跌，强信号使用实心高亮和白字。 */
+.quadrant-badge.quadrant-up { background: #d93025; color: #fff; border-color: #d93025; }
+.quadrant-badge.quadrant-down { background: #188038; color: #fff; border-color: #188038; }
+.quadrant-badge.quadrant-strong { background: #d93025; color: #fff; border-color: #d93025; }
+.quadrant-badge.quadrant-strong-up { background: #d93025; color: #fff; border-color: #d93025; }
+.quadrant-badge.quadrant-strong-down { background: #188038; color: #fff; border-color: #188038; }
+.badge-strong-up { background: #d93025 !important; color: #fff !important; border-color: #d93025 !important; font-weight: 700; }
+.badge-strong-down { background: #188038 !important; color: #fff !important; border-color: #188038 !important; font-weight: 700; }
+
+/* 四象限徽章统一视觉强化 */
+.quadrant-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 22px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 18px;
+  letter-spacing: .02em;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .18);
+}
+.quadrant-badge.quadrant-strong-up,
+.quadrant-badge.quadrant-strong-down {
+  min-height: 24px;
+  padding: 3px 11px;
+  font-size: 12px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .25);
 }

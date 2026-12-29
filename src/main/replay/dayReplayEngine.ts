@@ -49,6 +49,7 @@ import {
   loadMarketTotalPredictionProfile,
   loadSymbolPredictionProfile,
 } from '../storage/predictionProfileLoader';
+import { evaluateEtfTSignal, calculateEtfTNetReturn, summarizeEtfTTrades, type EtfTSignal, type EtfTTrade } from '../../core/etfTStrategy';
 
 const TOTAL_MINUTE_BARS = 240;
 const TOTAL_REPLAY_STEPS = 241; // 0 = 09:25 集合竞价，1..240 = minuteIndex 0..239
@@ -72,6 +73,7 @@ export interface DayReplayEngineOptions {
   onStateUpdate?: (state: MarketDashboardState) => void;
   /** 回放产生的告警（严格内存态，不写实盘 alert_events，不弹系统通知） */
   onReplayAlert?: (payload: AlertDispatchPayload) => void;
+  onStrategySignal?: (signal: EtfTSignal) => void;
 }
 
 export interface ReplayStepResult {
@@ -184,6 +186,7 @@ export class DayReplayEngine {
   private readonly stepIntervalMs: number;
   private readonly onStateUpdate?: (state: MarketDashboardState) => void;
   private readonly onReplayAlert?: (payload: AlertDispatchPayload) => void;
+  private readonly onStrategySignal?: (signal: EtfTSignal) => void;
 
   private energyConfig: EnergyEngineConfig;
   private readonly alertEngine: AlertEngine;
@@ -202,6 +205,9 @@ export class DayReplayEngine {
   private latestState: MarketDashboardState | null = null;
   private replayAlerts: AlertDispatchPayload[] = [];
   private nextReplayAlertId = -1;
+  private etfTSignals: EtfTSignal[] = [];
+  private etfTTrades: EtfTTrade[] = [];
+  private openEtfTrades = new Map<string, EtfTTrade>();
 
   constructor(options: DayReplayEngineOptions) {
     this.db = options.database;
@@ -214,6 +220,7 @@ export class DayReplayEngine {
         : DEFAULT_REPLAY_STEP_MS;
     this.onStateUpdate = options.onStateUpdate;
     this.onReplayAlert = options.onReplayAlert;
+    this.onStrategySignal = options.onStrategySignal;
 
     this.energyConfig = {
       ...DEFAULT_ENERGY_CONFIG,
@@ -246,6 +253,9 @@ export class DayReplayEngine {
   getLatestState(): MarketDashboardState | null {
     return this.latestState;
   }
+
+  getEtfTSignals(): EtfTSignal[] { return this.etfTSignals.map((s) => ({ ...s, reasons: [...s.reasons] })); }
+  getEtfTSummary() { return summarizeEtfTTrades(this.etfTTrades); }
 
   getReplayAlerts(): AlertEventRow[] {
     return this.replayAlerts.map((item) => ({ ...item }));
@@ -339,6 +349,9 @@ export class DayReplayEngine {
     this.replayAlerts = [];
     this.nextReplayAlertId = -1;
     this.alertEngine.resetCooldowns();
+    this.etfTSignals = [];
+    this.etfTTrades = [];
+    this.openEtfTrades.clear();
 
     // 立即推第一帧（09:25 集合竞价）
     this.stepNext();
@@ -540,6 +553,34 @@ export class DayReplayEngine {
       watchlist,
       recentAlerts: this.replayAlerts,
     };
+
+    if (minuteIndex !== null) {
+      for (const item of this.watchlistItems) {
+        const bars = (this.todayBarsBySymbol.get(item.symbol) ?? []).filter((b) => b.minuteIndex <= minuteIndex);
+        const last = bars[bars.length - 1];
+        if (!last) continue;
+        const vwapDen = bars.reduce((s, b) => s + Math.max(0, b.barTurnover), 0);
+        const vwap = vwapDen > 0 ? bars.reduce((s, b) => s + b.price * Math.max(0, b.barTurnover), 0) / vwapDen : null;
+        const prior = bars.length > 5 ? bars[bars.length - 6].price : null;
+        const prevVolumes = bars.slice(-6, -1).map((b) => b.barTurnover).filter((v) => Number.isFinite(v) && v > 0);
+        const avgVolume = prevVolumes.length ? prevVolumes.reduce((a, b) => a + b, 0) / prevVolumes.length : null;
+        const ownVolumeMultiple = avgVolume && avgVolume > 0 ? last.barTurnover / avgVolume : null;
+        const signal = evaluateEtfTSignal({ symbol: item.symbol, minuteIndex, price: last.price, vwap, priceReturn5Pct: prior && prior > 0 ? ((last.price - prior) / prior) * 100 : null, ownVolumeMultiple, marketProjectedSlope5: marketTotal.metrics?.slope ?? null, marketRatioPct: marketTotal.metrics?.cumRatioPct ?? null, state: 'IDLE', availableShares: 1, isEtf: /^(15|16|51|56|58|159|588)\d{3}\.(SH|SZ)$/.test(item.symbol) });
+        this.etfTSignals.push(signal);
+        if (signal.direction) {
+          const open = this.openEtfTrades.get(signal.symbol);
+          if (open && open.direction !== signal.direction) {
+            const closed = { ...open, closeMinuteIndex: minuteIndex, closePrice: last.price, netReturn: calculateEtfTNetReturn(open.direction, open.openPrice, last.price), reason: '反向信号平仓' };
+            this.etfTTrades.push(closed);
+            this.openEtfTrades.delete(signal.symbol);
+          } else if (!open) {
+            this.openEtfTrades.set(signal.symbol, { direction: signal.direction, openMinuteIndex: minuteIndex, closeMinuteIndex: null, openPrice: last.price, closePrice: null, netReturn: null, reason: signal.reasons.join(' · ') });
+          }
+          this.onStrategySignal?.(signal);
+        }
+      }
+      if (this.etfTSignals.length > 1000) this.etfTSignals.splice(0, this.etfTSignals.length - 1000);
+    }
 
     this.latestState = state;
     this.onStateUpdate?.(state);

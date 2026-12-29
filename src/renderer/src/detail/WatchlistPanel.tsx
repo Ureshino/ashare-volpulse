@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { DEFAULT_ALERT_CONFIG } from '../../../core/alertEngine';
+import { evaluateVolumePriceQuadrant } from '../../../core/volumePriceQuadrant';
 import { MONITORED_INDEX_SYMBOLS, OPTIONAL_INDEX_SYMBOLS } from '../../../shared/constants';
 import type {
   AlertMatchModeType,
@@ -15,6 +16,8 @@ import {
   formatSignedPct,
   formatTurnover,
   formatVolumeState,
+  formatVolumePriceQuadrant,
+  formatDirectVolumePriceQuadrant,
   getSignedToneClass,
   resolveSymbolChangePct,
   resolveSymbolPrice,
@@ -392,7 +395,8 @@ export function WatchlistPanel({
               const price = resolveSymbolPrice(snap);
               const pct = resolveSymbolChangePct(snap);
               const turnover = resolveSymbolTurnover(snap);
-              const badge = formatVolumeState(snap?.metrics?.volumeState);
+              const badge = formatVolumeState(snap?.metrics?.volumeState, pct);
+              const quadrant = formatDirectVolumePriceQuadrant(snap?.metrics?.volumeState, pct, snap?.degraded) ?? formatVolumePriceQuadrant(evaluateVolumePriceQuadrant({ volumeState: snap?.metrics?.volumeState, price, changePct: pct, prevClose: snap?.quote?.prevClose, degraded: snap?.degraded }));
               const hasCustom = Boolean(row.customThresholdsJson);
               const toneClass = getSignedToneClass(pct);
 
@@ -423,7 +427,7 @@ export function WatchlistPanel({
                     <span style={{ color: 'var(--text-secondary)' }}>
                       {turnover !== null ? formatTurnover(turnover) : '待拉取/降级'}
                     </span>
-                    <span className={`badge badge-compact badge-${badge.tone}`}>{badge.label}</span>
+                    {quadrant ? <span className={`badge badge-compact quadrant-badge quadrant-${quadrant.label === '放量上涨' ? 'strong-up' : quadrant.label === '缩量下跌' ? 'strong-down' : quadrant.tone}`} title="量价四象限">{quadrant.label}</span> : <span className={`badge badge-compact badge-${badge.tone}`}>{badge.label}</span>}
                   </div>
                   <div className="wl-col-actions">
                     <label className="inline-check" title="单股急放/急缩告警开关">
@@ -433,6 +437,10 @@ export function WatchlistPanel({
                         onChange={(e) => void handleToggleAlert(row.symbol, e.target.checked)}
                       />
                       <span>提醒</span>
+                    </label>
+                    <label className="inline-check" title="将该标的纳入 Fusion 做 T 策略">
+                      <input type="checkbox" checked={(() => { try { return JSON.parse(row.customThresholdsJson ?? '{}').fusionEnabled !== false; } catch { return true; } })()} onChange={(e) => { let custom: Record<string, unknown> = {}; try { custom = JSON.parse(row.customThresholdsJson ?? '{}'); } catch {} custom.fusionEnabled = e.target.checked; void window.api.updateWatchlistItem({ symbol: row.symbol, customThresholds: custom }); }} />
+                      <span>Fusion</span>
                     </label>
                     <button
                       type="button"

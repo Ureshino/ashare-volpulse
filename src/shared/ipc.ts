@@ -17,7 +17,8 @@ import type {
   WatchlistItemRow,
   WatchlistUpdateInput,
 } from './types';
-import type { KlineRequest, KlineResponse } from './kline';
+import type { KlineRequest, KlineResponse, MultiKlineRequest, MultiKlineResponse } from './kline';
+import type { EtfTSignal } from '../core/etfTStrategy';
 
 /** 主进程与渲染进程共享 IPC 通道定义 */
 export const IPC_CHANNELS = {
@@ -37,6 +38,18 @@ export const IPC_CHANNELS = {
   ALERT_SIMULATE: 'alert:simulate',
   TICKER_SEARCH: 'ticker:search',
   KLINE_GET: 'kline:get',
+  KLINE_GET_MULTI: 'kline:get-multi',
+  STRATEGY_GET_ETF_T_SIGNALS: 'strategy:get-etf-t-signals',
+  STRATEGY_GET_ETF_T_SUMMARY: 'strategy:get-etf-t-summary',
+  FUSION_GET_CONFIG: 'fusion:get-config',
+  FUSION_UPDATE_CONFIG: 'fusion:update-config',
+  FUSION_GET_POSITIONS: 'fusion:get-positions',
+  FUSION_GET_TRADES: 'fusion:get-trades',
+  FUSION_DELETE_TRADE: 'fusion:delete-trade',
+  FUSION_DELETE_SYMBOL_TRADES: 'fusion:delete-symbol-trades',
+  FUSION_DELETE_POSITION: 'fusion:delete-position',
+  FUSION_SIGNAL: 'fusion:signal',
+  FUSION_MANUAL: 'fusion:manual',
   MONITOR_GET_CONFIG: 'monitor:get-config',
   MONITOR_UPDATE_CONFIG: 'monitor:update-config',
   MONITOR_CONFIG_UPDATED: 'monitor:config-updated',
@@ -73,6 +86,17 @@ export interface PreloadApi {
   refreshMarketNow(): Promise<MarketDashboardState | null>;
   searchTickers(keyword: string, limit?: number): Promise<TickerSearchResult[]>;
   getKline(request: KlineRequest): Promise<KlineResponse>;
+  getMultiKline(request: MultiKlineRequest): Promise<MultiKlineResponse>;
+  getEtfTSignals(): Promise<EtfTSignal[]>;
+  getEtfTSummary(): Promise<{ tradeCount: number; totalReturn: number; winRate: number | null; maxDrawdown: number; averageReturn: number | null }>;
+  getFusionConfig(): Promise<import('./types').FusionStrategyConfig>;
+  updateFusionConfig(patch: Partial<import('./types').FusionStrategyConfig>): Promise<import('./types').FusionStrategyConfig>;
+  getFusionPositions(): Promise<import('./types').FusionPositionRow[]>;
+  getFusionTrades(): Promise<import('./types').FusionTradeRow[]>;
+  deleteFusionTrade(id: number): Promise<void>;
+  deleteFusionSymbolTrades(symbol: string): Promise<void>;
+  deleteFusionPosition(symbol: string): Promise<void>;
+  recordFusion(action: import('./types').FusionManualAction): Promise<import('./types').FusionPositionRow[]>;
   getMonitorConfig(): Promise<MonitorConfig>;
   updateMonitorConfig(patch: Partial<MonitorConfig>): Promise<MonitorConfig>;
   getWatchlist(): Promise<WatchlistItemRow[]>;

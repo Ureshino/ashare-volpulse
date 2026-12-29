@@ -111,14 +111,17 @@ export function getSignedToneColor(value: number | null | undefined): string {
   return value > 0 ? '#ff7b72' : '#56d364';
 }
 
-export function formatVolumeState(state: VolumeStateType | undefined): {
+export function formatVolumeState(state: VolumeStateType | undefined, changePct?: number | null): {
   label: string;
-  tone: 'up' | 'down' | 'flat' | 'muted';
+  tone: 'up' | 'down' | 'flat' | 'muted' | 'strong-up' | 'strong-down';
 } {
+  const directional = typeof changePct === 'number' && Number.isFinite(changePct) && Math.abs(changePct) > 0.1;
   switch (state) {
     case 'EXPANDING':
+      if (directional) return { label: changePct! > 0 ? '放量上涨' : '放量下跌', tone: changePct! > 0 ? 'strong-up' : 'strong-down' };
       return { label: '放量', tone: 'up' };
     case 'SHRINKING':
+      if (directional) return { label: changePct! > 0 ? '缩量上涨' : '缩量下跌', tone: changePct! > 0 ? 'up' : 'down' };
       return { label: '缩量', tone: 'down' };
     case 'FLAT':
       return { label: '平量', tone: 'flat' };
@@ -160,4 +163,29 @@ export function formatClockTime(timestampMs: number | null | undefined): string 
   const mm = String(shifted.getUTCMinutes()).padStart(2, '0');
   const ss = String(shifted.getUTCSeconds()).padStart(2, '0');
   return `${hh}:${mm}:${ss}`;
+}
+
+export function formatVolumePriceQuadrant(quadrant: string | null | undefined): { label: string; tone: 'up' | 'down' | 'strong-up' | 'strong-down' } | null {
+  switch (quadrant) {
+    case 'EXPANDING_UP': return { label: '放量上涨', tone: 'strong-up' };
+    case 'EXPANDING_DOWN': return { label: '放量下跌', tone: 'strong-down' };
+    case 'SHRINKING_UP': return { label: '缩量上涨', tone: 'up' };
+    case 'SHRINKING_DOWN': return { label: '缩量下跌', tone: 'down' };
+    default: return null;
+  }
+}
+
+export function formatDirectVolumePriceQuadrant(state: string | null | undefined, changePct: number | null | undefined, degraded = false) {
+  if (degraded || typeof changePct !== 'number' || !Number.isFinite(changePct) || Math.abs(changePct) <= 0.1) return null;
+  if (state === 'EXPANDING') {
+    return changePct > 0
+      ? { label: '放量上涨', tone: 'strong-up' as const }
+      : { label: '放量下跌', tone: 'strong-down' as const };
+  }
+  if (state === 'SHRINKING') {
+    return changePct > 0
+      ? { label: '缩量上涨', tone: 'up' as const }
+      : { label: '缩量下跌', tone: 'down' as const };
+  }
+  return null;
 }

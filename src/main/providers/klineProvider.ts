@@ -36,6 +36,26 @@ export interface KlineFetchOptions {
   limit?: number;
 }
 
+export interface KlineQualityReport {
+  valid: boolean;
+  issues: string[];
+}
+
+/** 检查已解析 K 线，避免异常价格、负成交量和时间倒序进入图表。 */
+export function validateKlineQuality(bars: readonly KlineBarRow[]): KlineQualityReport {
+  const issues: string[] = [];
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i];
+    if (!(b.open > 0 && b.close > 0 && b.high >= Math.max(b.open, b.close) && b.low <= Math.min(b.open, b.close))) {
+      issues.push(`第 ${i + 1} 根 OHLC 不一致`);
+    }
+    if (b.volume !== null && (!Number.isFinite(b.volume) || b.volume < 0)) issues.push(`第 ${i + 1} 根成交量异常`);
+    if (b.amount !== null && (!Number.isFinite(b.amount) || b.amount < 0)) issues.push(`第 ${i + 1} 根成交额异常`);
+    if (i > 0 && b.time <= bars[i - 1].time) issues.push('K 线时间未严格递增');
+  }
+  return { valid: issues.length === 0, issues: [...new Set(issues)].slice(0, 3) };
+}
+
 /** 把请求根数夹到 [1, max]；非法值一律退回 max（绝不把 0/NaN 发到上游） */
 function clampKlineLimit(limit: number | undefined, max: number): number {
   if (typeof limit !== 'number' || !Number.isFinite(limit) || limit <= 0) return max;
@@ -396,6 +416,7 @@ export class KlineProvider {
     const json = this.parseJson(text, 'eastmoney', 'kline response', status);
     const bars = parseEastmoneyKlineResponse(json, symbol, 'day');
     const meta = parseEastmoneyKlineMeta(json);
+    const quality = validateKlineQuality(bars);
 
     if (bars.length === 0) {
       return {
@@ -417,8 +438,8 @@ export class KlineProvider {
       bars,
       preClose: meta.preClose,
       source: 'eastmoney',
-      degraded: false,
-      degradedReason: null,
+      degraded: !quality.valid,
+      degradedReason: quality.valid ? null : `行情数据质量异常：${quality.issues.join('，')}`,
     };
   }
 
@@ -431,6 +452,7 @@ export class KlineProvider {
     const { status, text } = await this.request('tencent', url, TENCENT_REFERER);
     const json = this.parseJson(text, 'tencent', 'fqkline response', status);
     const parsed = parseTencentDailyKlineResponse(json, symbol);
+    const quality = validateKlineQuality(parsed.bars);
 
     if (parsed.bars.length === 0) {
       return {
@@ -452,8 +474,8 @@ export class KlineProvider {
       bars: parsed.bars,
       preClose: parsed.preClose,
       source: 'tencent',
-      degraded: false,
-      degradedReason: null,
+      degraded: !quality.valid,
+      degradedReason: quality.valid ? null : `行情数据质量异常：${quality.issues.join('，')}`,
     };
   }
 
@@ -479,6 +501,7 @@ export class KlineProvider {
     const { status, text } = await this.request('tencent', url, TENCENT_REFERER);
     const json = this.parseJson(text, 'tencent', 'mkline response', status);
     const parsed = parseTencentMinuteKlineResponse(json, symbol, period);
+    const quality = validateKlineQuality(parsed.bars);
 
     if (parsed.bars.length === 0) {
       return {
@@ -500,8 +523,8 @@ export class KlineProvider {
       bars: parsed.bars,
       preClose: parsed.preClose,
       source: 'tencent',
-      degraded: false,
-      degradedReason: null,
+      degraded: !quality.valid,
+      degradedReason: quality.valid ? null : `行情数据质量异常：${quality.issues.join('，')}`,
     };
   }
 }

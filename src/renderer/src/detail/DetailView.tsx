@@ -10,6 +10,7 @@ import type {
   MonitorConfig,
   WatchlistItemRow,
 } from '../../../shared/types';
+import { evaluateVolumePriceQuadrant } from '../../../core/volumePriceQuadrant';
 import {
   formatClockTime,
   formatPhaseLabel,
@@ -18,6 +19,8 @@ import {
   formatSignedTurnover,
   formatTurnover,
   formatVolumeState,
+  formatVolumePriceQuadrant,
+  formatDirectVolumePriceQuadrant,
   getSignedToneClass,
   resolveSymbolChangePct,
   resolveSymbolPrice,
@@ -28,6 +31,7 @@ import { EnergyDualChart } from './EnergyDualChart';
 import { IntradayView } from './IntradayView';
 import { SettingsPanel } from './SettingsPanel';
 import { WatchlistPanel } from './WatchlistPanel';
+import { FusionPositionsPage } from './FusionPositionsPage';
 
 const MANAGED_INDEX_SET = new Set<string>(ALL_INDEX_SYMBOLS);
 
@@ -38,7 +42,7 @@ export function DetailView() {
   const [watchlistRows, setWatchlistRows] = useState<WatchlistItemRow[]>([]);
   const [alerts, setAlerts] = useState<AlertEventRow[]>([]);
   const [alertScope, setAlertScope] = useState<AlertHistoryScope>('today');
-  const [activeTab, setActiveTab] = useState<DetailTab>('chart');
+  const [activeTab, setActiveTab] = useState<DetailTab>('intraday');
   const [selectedSymbol, setSelectedSymbol] = useState<string>(MARKET_TOTAL_SYMBOL);
   const [bossKeyInput, setBossKeyInput] = useState<string>('Alt+Shift+A');
   const [bossKeyFeedback, setBossKeyFeedback] = useState<BossKeyStatus | null>(null);
@@ -57,7 +61,12 @@ export function DetailView() {
     const resolvedScope = scope ?? alertScopeRef.current;
     const resolvedDate = resolvedScope === 'today' ? (tradeDate ?? activeTradeDateRef.current) : undefined;
     void window.api
-      .getRecentAlerts(resolvedDate, 150)
+      .getRecentAlerts(resolvedDate, 500)
+      .then((rows) => {
+        if (resolvedScope !== 'all') return rows;
+        const dates = [...new Set(rows.map((row) => row.tradeDate))].sort().reverse().slice(0, 3);
+        return rows.filter((row) => dates.includes(row.tradeDate));
+      })
       .then(setAlerts)
       .catch(() => {});
   }, []);
@@ -223,8 +232,16 @@ export function DetailView() {
 
   const handleJumpToChart = (symbol: string) => {
     setSelectedSymbol(symbol);
-    setActiveTab('chart');
+    setActiveTab('intraday');
   };
+
+  // 分时线页签没有「沪深两市」聚合口径的逐笔价格：切到该页签（或从 HUD 默认进入）时
+  // 若仍停留在聚合口径，自动切到首个指数，避免打开即空图
+  useEffect(() => {
+    if (activeTab !== 'intraday' || selectedSymbol !== MARKET_TOTAL_SYMBOL) return;
+    const firstIndex = market?.indices[0]?.symbol;
+    if (firstIndex) setSelectedSymbol(firstIndex);
+  }, [activeTab, selectedSymbol, market]);
 
   const handleMarkAlertRead = useCallback(
     (id: number) => {
@@ -297,18 +314,21 @@ export function DetailView() {
       ? market?.marketTotal.degradedReason ?? null
       : selectedSnapshot?.degradedReason ?? null;
 
-  const volBadge = formatVolumeState(metrics?.volumeState);
+  const volBadge = formatVolumeState(metrics?.volumeState, selectedSnapshot?.quote?.changePct);
+  const quadrantBadge = formatDirectVolumePriceQuadrant(metrics?.volumeState, selectedSnapshot?.quote?.changePct, selectedSnapshot?.degraded) ?? formatVolumePriceQuadrant(evaluateVolumePriceQuadrant({ volumeState: metrics?.volumeState, price: selectedSnapshot?.quote?.price, changePct: selectedSnapshot?.quote?.changePct, prevClose: selectedSnapshot?.quote?.prevClose, degraded: selectedSnapshot?.degraded }));
 
   /** 标的切换胶囊：沪深两市 + 四大指数 + 全部自选股（分时能量页与分时线页共用） */
   const symbolPills = (
     <div className="symbol-pills">
-      <button
-        type="button"
-        className={`pill-btn ${selectedSymbol === MARKET_TOTAL_SYMBOL ? 'active' : ''}`}
-        onClick={() => setSelectedSymbol(MARKET_TOTAL_SYMBOL)}
-      >
-        沪深两市
-      </button>
+      {activeTab !== 'intraday' && (
+        <button
+          type="button"
+          className={`pill-btn ${selectedSymbol === MARKET_TOTAL_SYMBOL ? 'active' : ''}`}
+          onClick={() => setSelectedSymbol(MARKET_TOTAL_SYMBOL)}
+        >
+          沪深两市
+        </button>
+      )}
       {(market?.indices ?? []).map((idx) => (
         <button
           key={idx.symbol}
@@ -367,6 +387,7 @@ export function DetailView() {
             >
               分时能量
             </button>
+              <button type="button" className={`tab-btn ${activeTab === 'fusion' ? 'active' : ''}`} onClick={() => setActiveTab('fusion')}>Fusion 持仓</button>
             <button
               type="button"
               className={`tab-btn ${activeTab === 'watchlist' ? 'active' : ''}`}
@@ -452,7 +473,7 @@ export function DetailView() {
                         降级
                       </span>
                     )}
-                    <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>
+                    {quadrantBadge ? <span className={`badge quadrant-badge quadrant-${quadrantBadge.label === '放量上涨' ? 'strong-up' : quadrantBadge.label === '缩量下跌' ? 'strong-down' : quadrantBadge.tone}`} title="量价四象限">{quadrantBadge.label}</span> : <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>}
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -544,6 +565,7 @@ export function DetailView() {
               onModalOpenChange={handleModalOpenChange}
             />
           )}
+          {activeTab === 'fusion' && <FusionPositionsPage market={market} onJumpToChart={handleJumpToChart} />}
 
           {activeTab === 'alerts' && (
             <AlertsPanel

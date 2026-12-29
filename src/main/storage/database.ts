@@ -12,6 +12,7 @@ import type {
   PruneResult,
   TradingDayRow,
   WatchlistItemRow,
+  FusionPositionRow,
 } from '../../shared/types';
 
 /**
@@ -98,6 +99,8 @@ export class AppDatabase {
         message TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         is_read INTEGER NOT NULL DEFAULT 0
+        ,event_type TEXT
+        ,fusion_meta_json TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_alert_events_trade_date
@@ -106,6 +109,21 @@ export class AppDatabase {
       CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS fusion_positions (
+        symbol TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL,
+        entry_date TEXT, entry_minute_index INTEGER, entry_price REAL, entry_day_max_price REAL,
+        hold_trading_days INTEGER NOT NULL DEFAULT 0, last_eval_date TEXT, last_eval_minute_index INTEGER,
+        ref_high REAL, seen_pullback INTEGER NOT NULL DEFAULT 0, trough_since_high REAL, in_surge INTEGER NOT NULL DEFAULT 0,
+        surge_start_minute_index INTEGER, surge_max_price REAL, surge_vol_sum REAL NOT NULL DEFAULT 0, surge_vol_count INTEGER NOT NULL DEFAULT 0,
+        seen_above_vwap INTEGER NOT NULL DEFAULT 0, below_vwap_count INTEGER NOT NULL DEFAULT 0, pending_exit_reason TEXT,
+        entries_today_date TEXT, entries_today_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'AUTO'
+      );
+      CREATE TABLE IF NOT EXISTS fusion_trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, name TEXT NOT NULL, action TEXT NOT NULL,
+        trade_date TEXT NOT NULL, minute_index INTEGER, price REAL NOT NULL, quantity REAL NOT NULL,
+        fee REAL NOT NULL DEFAULT 0, pnl REAL, reason TEXT NOT NULL, created_at INTEGER NOT NULL
       );
     `);
 
@@ -116,6 +134,10 @@ export class AppDatabase {
     if (!alertColumns.some((col) => col.name === 'is_read')) {
       this.db.exec('ALTER TABLE alert_events ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0;');
     }
+    if (!alertColumns.some((col) => col.name === 'event_type')) this.db.exec('ALTER TABLE alert_events ADD COLUMN event_type TEXT;');
+    if (!alertColumns.some((col) => col.name === 'fusion_meta_json')) this.db.exec('ALTER TABLE alert_events ADD COLUMN fusion_meta_json TEXT;');
+    const fusionCols = this.db.prepare('PRAGMA table_info(fusion_positions)').all() as Array<{ name: string }>;
+    if (!fusionCols.some((col) => col.name === 'source')) this.db.exec("ALTER TABLE fusion_positions ADD COLUMN source TEXT NOT NULL DEFAULT 'AUTO';");
   }
 
   /** 在单个 SQLite 事务中执行操作，异常时自动回滚 */
@@ -436,9 +458,9 @@ export class AppDatabase {
       .prepare(
         `INSERT INTO alert_events (
            symbol, name, trade_date, minute_index, direction,
-           slope, window_multiple, cum_ratio, message, created_at
+           slope, window_multiple, cum_ratio, message, created_at, event_type, fusion_meta_json
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         event.symbol,
@@ -450,7 +472,9 @@ export class AppDatabase {
         event.windowMultiple,
         event.cumRatio,
         event.message,
-        event.createdAt
+        event.createdAt,
+        event.eventType ?? null,
+        event.fusionMeta ? JSON.stringify(event.fusionMeta) : null
       );
     return Number(result.lastInsertRowid);
   }
@@ -461,7 +485,7 @@ export class AppDatabase {
         ? this.db
             .prepare(
               `SELECT id, symbol, name, trade_date, minute_index, direction,
-                      slope, window_multiple, cum_ratio, message, created_at, is_read
+                      slope, window_multiple, cum_ratio, message, created_at, is_read, event_type, fusion_meta_json
                FROM alert_events
                WHERE trade_date = ?
                ORDER BY created_at DESC, id DESC
@@ -471,7 +495,7 @@ export class AppDatabase {
         : this.db
             .prepare(
               `SELECT id, symbol, name, trade_date, minute_index, direction,
-                      slope, window_multiple, cum_ratio, message, created_at, is_read
+                      slope, window_multiple, cum_ratio, message, created_at, is_read, event_type, fusion_meta_json
                FROM alert_events
                ORDER BY created_at DESC, id DESC
                LIMIT ?`
@@ -490,6 +514,8 @@ export class AppDatabase {
       message: string;
       created_at: number;
       is_read: number;
+      event_type: string | null;
+      fusion_meta_json: string | null;
     }>;
 
     return rows.map((r) => ({
@@ -505,6 +531,8 @@ export class AppDatabase {
       message: r.message,
       createdAt: r.created_at,
       isRead: r.is_read === 1,
+      eventType: r.event_type as AlertEventInput['eventType'] ?? undefined,
+      fusionMeta: r.fusion_meta_json ? JSON.parse(r.fusion_meta_json) : null,
     }));
   }
 
@@ -637,6 +665,36 @@ export class AppDatabase {
       distinctBarDatesCount: countOf('SELECT COUNT(DISTINCT trade_date) AS cnt FROM intraday_bars'),
     };
   }
+
+  getFusionPositions(): FusionPositionRow[] {
+    const rows = this.db.prepare('SELECT * FROM fusion_positions ORDER BY symbol').all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      symbol: String(r.symbol), name: String(r.name), status: r.status === 'OPEN' ? 'OPEN' : 'CLOSED',
+      entryDate: (r.entry_date as string | null) ?? null, entryMinuteIndex: (r.entry_minute_index as number | null) ?? null,
+      entryPrice: (r.entry_price as number | null) ?? null, entryDayMaxPrice: (r.entry_day_max_price as number | null) ?? null,
+      holdTradingDays: Number(r.hold_trading_days ?? 0), lastEvalDate: (r.last_eval_date as string | null) ?? null,
+      lastEvalMinuteIndex: (r.last_eval_minute_index as number | null) ?? null, refHigh: (r.ref_high as number | null) ?? null,
+      seenPullback: Number(r.seen_pullback) === 1, troughSinceHigh: (r.trough_since_high as number | null) ?? null,
+      inSurge: Number(r.in_surge) === 1, surgeStartMinuteIndex: (r.surge_start_minute_index as number | null) ?? null,
+      surgeMaxPrice: (r.surge_max_price as number | null) ?? null, surgeVolSum: Number(r.surge_vol_sum ?? 0), surgeVolCount: Number(r.surge_vol_count ?? 0),
+      seenAboveVwap: Number(r.seen_above_vwap) === 1, belowVwapCount: Number(r.below_vwap_count ?? 0),
+      pendingExitReason: (r.pending_exit_reason as FusionPositionRow['pendingExitReason']) ?? null,
+      entriesTodayDate: (r.entries_today_date as string | null) ?? null, entriesTodayCount: Number(r.entries_today_count ?? 0), updatedAt: Number(r.updated_at),
+    }));
+  }
+
+  upsertFusionPosition(row: FusionPositionRow): void {
+    const values = [row.symbol, row.name, row.status, row.entryDate, row.entryMinuteIndex, row.entryPrice, row.entryDayMaxPrice, row.holdTradingDays, row.lastEvalDate, row.lastEvalMinuteIndex, row.refHigh, row.seenPullback ? 1 : 0, row.troughSinceHigh, row.inSurge ? 1 : 0, row.surgeStartMinuteIndex, row.surgeMaxPrice, row.surgeVolSum, row.surgeVolCount, row.seenAboveVwap ? 1 : 0, row.belowVwapCount, row.pendingExitReason, row.entriesTodayDate, row.entriesTodayCount, row.updatedAt];
+    this.db.prepare(`INSERT OR REPLACE INTO fusion_positions (symbol,name,status,entry_date,entry_minute_index,entry_price,entry_day_max_price,hold_trading_days,last_eval_date,last_eval_minute_index,ref_high,seen_pullback,trough_since_high,in_surge,surge_start_minute_index,surge_max_price,surge_vol_sum,surge_vol_count,seen_above_vwap,below_vwap_count,pending_exit_reason,entries_today_date,entries_today_count,updated_at) VALUES (${values.map(() => '?').join(',')})`).run(...values);
+  }
+
+  deleteFusionPosition(symbol: string): void { this.db.prepare('DELETE FROM fusion_positions WHERE symbol = ?').run(symbol.trim().toUpperCase()); }
+  markFusionPositionSource(symbol: string, source: 'MANUAL' | 'AUTO'): void { this.db.prepare('UPDATE fusion_positions SET source = ? WHERE symbol = ?').run(source, symbol.trim().toUpperCase()); }
+  getFusionTrades(limit = 500): import('../../shared/types').FusionTradeRow[] { return this.db.prepare('SELECT id,symbol,name,action,trade_date,minute_index,price,quantity,fee,pnl,reason,created_at FROM fusion_trades ORDER BY created_at DESC,id DESC LIMIT ?').all(limit).map((r) => { const x = r as Record<string, unknown>; return { id: Number(x.id), symbol: String(x.symbol), name: String(x.name), action: x.action === 'SELL' ? 'SELL' : 'BUY', tradeDate: String(x.trade_date), minuteIndex: x.minute_index as number | null, price: Number(x.price), quantity: Number(x.quantity), fee: Number(x.fee), pnl: x.pnl as number | null, reason: String(x.reason), createdAt: Number(x.created_at) }; }); }
+  insertFusionTrade(event: AlertEventInput): void { const meta = event.fusionMeta; if (!meta || !event.eventType) return; this.db.prepare('INSERT INTO fusion_trades (symbol,name,action,trade_date,minute_index,price,quantity,fee,pnl,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(event.symbol, event.name, meta.action, event.tradeDate, event.minuteIndex, meta.triggerPrice, 1, 0, meta.unrealizedPct === null || meta.unrealizedPct === undefined ? null : meta.unrealizedPct / 100, meta.ruleSummary || event.message, event.createdAt); }
+  insertFusionTradeRecord(record: Omit<import('../../shared/types').FusionTradeRow, 'id'>): void { this.db.prepare('INSERT INTO fusion_trades (symbol,name,action,trade_date,minute_index,price,quantity,fee,pnl,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(record.symbol, record.name, record.action, record.tradeDate, record.minuteIndex, record.price, record.quantity, record.fee, record.pnl, record.reason, record.createdAt); }
+  deleteFusionTrade(id: number): void { this.db.prepare('DELETE FROM fusion_trades WHERE id = ?').run(id); }
+  deleteFusionSymbolTrades(symbol: string): void { this.db.prepare('DELETE FROM fusion_trades WHERE symbol = ?').run(symbol.trim().toUpperCase()); }
 
   close(): void {
     if (!this.closed) {

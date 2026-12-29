@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { recordFusion } from './storage/fusionManual';
 import { app, ipcMain, safeStorage } from 'electron';
 import { getMarketPhase, getPrevTradingDate, getShanghaiParts } from '../core/tradingClock';
 import {
@@ -10,7 +11,7 @@ import {
 } from '../shared/constants';
 import { IPC_CHANNELS } from '../shared/ipc';
 import { isValidMinutePeriod } from '../shared/kline';
-import type { KlineRequest, KlineResponse } from '../shared/kline';
+import type { KlineRequest, KlineResponse, MultiKlineRequest, MultiKlineResponse } from '../shared/kline';
 import type {
   AlertDirection,
   AlertEventInput,
@@ -124,7 +125,12 @@ function broadcastMarketState(state: MarketDashboardState): void {
 }
 
 function handleAlertTriggered(event: AlertEventInput): void {
-  alertDispatcher?.dispatch(event);
+  if (event.eventType === 'FUSION_BUY' || event.eventType === 'FUSION_SELL') database?.insertFusionTrade(event);
+  const dispatched = alertDispatcher?.dispatch(event);
+  if (dispatched && (event.eventType === 'FUSION_BUY' || event.eventType === 'FUSION_SELL')) {
+    const action = event.eventType === 'FUSION_BUY' ? '买入候选' : '卖出候选';
+    alertDispatcher?.notifyResearch(`Fusion ${action} · ${event.name}`, event.fusionMeta?.ruleSummary ?? event.message, event.symbol);
+  }
 }
 
 function applyAutoLaunchSetting(enabled: boolean): boolean {
@@ -365,6 +371,38 @@ function registerIpcHandlers(): void {
       return klineCacheService.fetchMinute(symbol, period, { forceRefresh });
     }
   );
+
+  ipcMain.handle(IPC_CHANNELS.KLINE_GET_MULTI, async (_event, request: MultiKlineRequest): Promise<MultiKlineResponse> => {
+    if (!klineCacheService) throw new Error('KlineCacheService is not initialized.');
+    const symbol = typeof request?.symbol === 'string' ? request.symbol.trim() : '';
+    if (!symbol) throw new Error('Kline request requires a symbol.');
+    const allowed = new Set(['day', 'm5', 'm15', 'm30', 'm60', 'm120'] as const);
+    const periods = [...new Set((Array.isArray(request?.periods) ? request.periods : ['day', 'm5', 'm15', 'm30', 'm60']) .filter((p): p is KlineRequest['period'] => allowed.has(p as never)))];
+    const results = await Promise.all(periods.map(async (period) => [period, period === 'day'
+      ? await klineCacheService!.fetchDaily(symbol, { forceRefresh: request?.forceRefresh === true })
+      : await klineCacheService!.fetchMinute(symbol, period, { forceRefresh: request?.forceRefresh === true })] as const));
+    return Object.fromEntries(results);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.STRATEGY_GET_ETF_T_SIGNALS, () => replayEngine?.getEtfTSignals() ?? []);
+  ipcMain.handle(IPC_CHANNELS.STRATEGY_GET_ETF_T_SUMMARY, () => replayEngine?.getEtfTSummary() ?? { tradeCount: 0, totalReturn: 0, winRate: null, maxDrawdown: 0, averageReturn: null });
+  ipcMain.handle(IPC_CHANNELS.FUSION_GET_CONFIG, () => monitorSettingsStore?.load().fusionStrategy);
+  ipcMain.handle(IPC_CHANNELS.FUSION_UPDATE_CONFIG, (_event, patch: Record<string, unknown>) => {
+    if (!monitorSettingsStore) throw new Error('MonitorSettingsStore is not initialized.');
+    const current = monitorSettingsStore.load();
+    const next = monitorSettingsStore.update({ fusionStrategy: { ...(current.fusionStrategy ?? {}), ...patch } } as never);
+    windowManager?.broadcast(IPC_CHANNELS.MONITOR_CONFIG_UPDATED, next);
+    return next.fusionStrategy;
+  });
+  ipcMain.handle(IPC_CHANNELS.FUSION_GET_POSITIONS, () => database?.getFusionPositions() ?? []);
+  ipcMain.handle(IPC_CHANNELS.FUSION_GET_TRADES, () => database?.getFusionTrades() ?? []);
+  ipcMain.handle(IPC_CHANNELS.FUSION_DELETE_TRADE, (_event, id: number) => { if (!database || !Number.isInteger(id)) throw new Error('无效的做T记录'); database.deleteFusionTrade(id); });
+  ipcMain.handle(IPC_CHANNELS.FUSION_DELETE_SYMBOL_TRADES, (_event, symbol: string) => { if (!database || typeof symbol !== 'string') throw new Error('无效的标的'); database.deleteFusionSymbolTrades(symbol); });
+  ipcMain.handle(IPC_CHANNELS.FUSION_DELETE_POSITION, (_event, symbol: string) => { if (!database || typeof symbol !== 'string') throw new Error('无效的标的'); database.deleteFusionPosition(symbol); });
+  ipcMain.handle(IPC_CHANNELS.FUSION_MANUAL, (_event, action: import('../shared/types').FusionManualAction) => {
+    if (!database || replayEngine) throw new Error('当前无法修改研究持仓，回放期间仅可查看');
+    return recordFusion(database, action);
+  });
 
   ipcMain.handle(IPC_CHANNELS.MONITOR_GET_CONFIG, (): MonitorConfig => {
     if (!monitorSettingsStore) {
@@ -778,6 +816,13 @@ function initServices(): void {
       onReplayAlert: (payload) => {
         // 回放告警仅驱动界面呼吸高亮与事件流展示，不入实盘库、不弹系统通知
         windowManager?.broadcast(IPC_CHANNELS.ALERT_TRIGGERED, payload);
+      },
+      onStrategySignal: (signal) => {
+        alertDispatcher?.notifyResearch(
+          `${signal.direction === 'LONG_T' ? '正T' : '反T'}候选 · ${signal.symbol}`,
+          signal.reasons.join(' · ') || '策略条件满足',
+          signal.symbol
+        );
       },
     });
   } else {

@@ -22,6 +22,7 @@ import {
   type SymbolAlertOverride,
   type SymbolTurnoverSnapshot,
 } from '../../core';
+import { FusionStrategyEngine, computeMarketFusionContext, type FusionBarPoint } from '../../core/fusionStrategyEngine';
 import {
   CORE_INDEX_SYMBOLS,
   DEFAULT_POLLING_INTERVAL_SEC,
@@ -37,6 +38,7 @@ import {
   PRIMARY_RECOVERY_PROBE_INTERVAL_MS,
   SETTING_CALENDAR_SYNC_DATE,
   SETTING_POST_CLOSE_RECONCILED,
+  SETTING_MONITOR_CONFIG,
   normalizeEnabledCoreIndices,
   normalizeEnabledOptionalIndices,
   resolveDisplayedIndices,
@@ -266,6 +268,8 @@ export class PollingScheduler {
   private readonly klineProvider: KlineProvider | null;
 
   private readonly alertEngine: AlertEngine;
+  /** Fusion 引擎先完成持仓水合，信号接入在市场上下文适配完成后启用。 */
+  private readonly fusionEngine: FusionStrategyEngine;
   private energyConfig: EnergyEngineConfig;
   private enabledCoreIndices: CoreIndexSymbol[] = [...CORE_INDEX_SYMBOLS];
   private enabledOptionalIndices: OptionalIndexSymbol[] = [];
@@ -357,6 +361,8 @@ export class PollingScheduler {
         : {}),
       ...(options.alertConfig ?? {}),
     });
+    this.fusionEngine = new FusionStrategyEngine();
+    this.fusionEngine.hydrate(null, this.db.getFusionPositions(), []);
     this.enabledCoreIndices =
       options.enabledCoreIndices === undefined
         ? [...CORE_INDEX_SYMBOLS]
@@ -1720,6 +1726,34 @@ export class PollingScheduler {
     if (marketTotal.degraded) {
       degradedReasons.push(`MARKET_TOTAL_${marketTotal.degradedReason ?? 'DEGRADED'}`);
     }
+
+    // Fusion 第二阶段：在每次看板刷新后构建已闭合分钟上下文。策略开关关闭时引擎只返回空事件。
+    const storedMonitor = this.db.getSetting<{ fusionStrategy?: import('../../shared/types').FusionStrategyConfig }>(SETTING_MONITOR_CONFIG);
+    if (storedMonitor?.fusionStrategy) this.fusionEngine.updateConfig(storedMonitor.fusionStrategy);
+    const fusionConfig = this.fusionEngine.getConfig();
+    const marketBars = marketTotal.todaySeries.map((b) => ({ minuteIndex: b.minuteIndex, cumTurnover: b.cumTurnover }));
+    const marketPrevBars = marketTotal.prevSeries.map((b) => ({ minuteIndex: b.minuteIndex, cumTurnover: b.cumTurnover }));
+    const marketContext = computeMarketFusionContext({
+      todayBars: marketBars,
+      prevBars: marketPrevBars,
+      prevFullDayTurnover: marketTotal.prevFullDayTurnover,
+      predictionProfile: this.predictionProfiles.get(MARKET_TOTAL_SYMBOL) ?? null,
+      baseline5dBars: null,
+      csi1000ChangePct: this.latestSnapshots.get('000852.SH')?.changePct ?? null,
+      sse50ChangePct: this.latestSnapshots.get('000016.SH')?.changePct ?? null,
+      minuteIndex: currentMinuteIndex,
+      currentTodayCumTurnover: marketTotal.cumTurnover,
+      config: fusionConfig,
+    });
+    const fusionSymbols = watchlistItems.map((item) => {
+      const snap = this.latestSnapshots.get(item.symbol) ?? null;
+      const bars = (this.todayBars.get(item.symbol) ?? []).filter((b) => b.minuteIndex <= (currentMinuteIndex ?? -1));
+      const todayBars: FusionBarPoint[] = bars.map((b) => ({ minuteIndex: b.minuteIndex, price: b.price, cumVolume: b.cumVolume, cumTurnover: b.cumTurnover, barTurnover: b.barTurnover }));
+      return { symbol: item.symbol, name: item.name, enabled: fusionConfig.enabled, snapshotValid: Boolean(snap), price: snap?.price ?? null, prevClose: snap?.prevClose ?? null, minuteIndex: currentMinuteIndex, cumVolume: snap?.volumeShares ?? null, cumTurnover: snap?.turnover ?? null, todayBars };
+    });
+    const fusionResult = this.fusionEngine.evaluate({ mode: this.mode, phase, tradeDate: this.displayTradeDate, timestampMs: nowMs, globalStale: stale, marketContext, symbols: fusionSymbols });
+    for (const position of fusionResult.changedPositions) this.db.upsertFusionPosition(position);
+    for (const event of fusionResult.triggeredEvents) this.onAlertTriggered?.(event);
 
     // 2. 计算已开启展示的主要板块指数 + 可选扩展指数
     const displayedIndices = resolveDisplayedIndices(

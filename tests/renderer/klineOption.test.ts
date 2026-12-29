@@ -15,12 +15,18 @@ import {
   INTRADAY_X_LABELS,
   MAX_AUTO_REFRESH_MS,
   MIN_AUTO_REFRESH_MS,
+  buildIntradayAverageSeries,
+  buildIntradayBandSeries,
+  buildIntradayBandSignals,
   buildIntradayPriceSeries,
   buildMaReferences,
+  INTRADAY_BAND_FACTOR,
   lastPositiveValue,
   resolveAutoRefreshIntervalMs,
   resolveChartHeaderQuote,
+  resolveIntradayAxisBounds,
   resolveKlineRefreshIntervalMs,
+  resolvePriceLimitPct,
   shouldAutoRefresh,
 } from '../../src/renderer/src/detail/intradaySeries';
 import { TOTAL_TRADING_MINUTES } from '../../src/core/tradingClock';
@@ -205,15 +211,11 @@ describe('buildIntradayLineOption', () => {
   const xLabels = ['09:25', '09:30', '09:31'];
   const priceSeries: Array<number | null> = [10.1, 10.2, null];
 
-  it('draws MA references and the previous close as markLines', () => {
+  it('draws only the previous close as markLine (MA values are rendered outside the chart)', () => {
     const option = buildIntradayLineOption({
       xLabels,
       priceSeries,
       priceSeriesName: '价格',
-      maReferences: [
-        { window: 7, value: 10.05 },
-        { window: 233, value: 9.8 },
-      ],
       preClose: 10.0,
       name: '浦发银行',
       lunchSlot: INTRADAY_LUNCH_SLOT,
@@ -221,12 +223,9 @@ describe('buildIntradayLineOption', () => {
     }) as any;
 
     const markLine = option.series[0].markLine;
-    // 2 条均线 + 1 条昨收
-    expect(markLine.data).toHaveLength(3);
-    expect(markLine.data[0].yAxis).toBe(10.05);
-    expect(markLine.data[0].lineStyle.type).toBe('dashed');
-    expect(markLine.data[2].name).toBe('昨收');
-    expect(markLine.data[2].lineStyle.type).toBe('dotted');
+    expect(markLine.data).toHaveLength(1);
+    expect(markLine.data[0].name).toBe('昨收');
+    expect(markLine.data[0].lineStyle.type).toBe('dotted');
   });
 
   it('omits the previous-close line when preClose is missing', () => {
@@ -234,13 +233,12 @@ describe('buildIntradayLineOption', () => {
       xLabels,
       priceSeries,
       priceSeriesName: '价格',
-      maReferences: [{ window: 7, value: 10.05 }],
       preClose: null,
       name: '浦发银行',
       lunchSlot: INTRADAY_LUNCH_SLOT,
       finalSlot: INTRADAY_FINAL_SLOT,
     }) as any;
-    expect(option.series[0].markLine.data).toHaveLength(1);
+    expect(option.series[0].markLine).toBeUndefined();
   });
 
   it('keeps null gaps in the price line (no zero filling)', () => {
@@ -248,7 +246,6 @@ describe('buildIntradayLineOption', () => {
       xLabels,
       priceSeries,
       priceSeriesName: '价格',
-      maReferences: [],
       preClose: 10.0,
       name: '浦发银行',
       lunchSlot: INTRADAY_LUNCH_SLOT,
@@ -263,7 +260,6 @@ describe('buildIntradayLineOption', () => {
       xLabels,
       priceSeries: [10.1, 11, null],
       priceSeriesName: '分时价',
-      maReferences: [],
       preClose: 10.0,
       name: '浦发银行',
       lunchSlot: INTRADAY_LUNCH_SLOT,
@@ -280,7 +276,6 @@ describe('buildIntradayLineOption', () => {
       xLabels,
       priceSeries: [10.1, 11, null],
       priceSeriesName: '分时价',
-      maReferences: [],
       preClose: null,
       name: '浦发银行',
       lunchSlot: INTRADAY_LUNCH_SLOT,
@@ -296,7 +291,6 @@ describe('buildIntradayLineOption', () => {
       xLabels,
       priceSeries,
       priceSeriesName: '价格',
-      maReferences: [],
       preClose: 10.0,
       name: '浦发银行',
       lunchSlot: 1,
@@ -437,5 +431,210 @@ describe('chart header quote', () => {
     expect(lastPositiveValue([])).toBeNull();
     // 0 与 NaN 都不是有效成交价
     expect(lastPositiveValue([10.1, 0, Number.NaN])).toBe(10.1);
+  });
+});
+
+describe('intraday price limit by board', () => {
+  it('resolves 10% / 20% / 30% by board and ST', () => {
+    expect(resolvePriceLimitPct('600519.SH', '贵州茅台', false)).toBe(10);
+    expect(resolvePriceLimitPct('000001.SZ', '平安银行', false)).toBe(10);
+    expect(resolvePriceLimitPct('300750.SZ', '宁德时代', false)).toBe(20);
+    expect(resolvePriceLimitPct('688981.SH', '中芯国际', false)).toBe(20);
+    expect(resolvePriceLimitPct('830799.BJ', '艾融软件', false)).toBe(30);
+    expect(resolvePriceLimitPct('920001.BJ', '北交所新股', false)).toBe(30);
+    expect(resolvePriceLimitPct('600000.SH', '*ST某某', false)).toBe(5);
+    // 创业板/科创板的 ST 仍按 20%
+    expect(resolvePriceLimitPct('300001.SZ', 'ST创业', false)).toBe(20);
+  });
+
+  it('returns null for indices and aggregate market total', () => {
+    expect(resolvePriceLimitPct('000001.SH', '上证指数', true)).toBeNull();
+    expect(resolvePriceLimitPct('MARKET_TOTAL', '沪深两市', false)).toBeNull();
+    expect(resolvePriceLimitPct(null, null, false)).toBeNull();
+  });
+});
+
+describe('intraday average line and axis bounds', () => {
+  it('computes VWAP into 241 slots from cumulative turnover / volume', () => {
+    const snapshot: any = {
+      todaySeries: [
+        { minuteIndex: 0, price: 10.1, cumVolume: 1000, cumTurnover: 10000 },
+        { minuteIndex: 1, price: 10.2, cumVolume: 2000, cumTurnover: 20400 },
+        { minuteIndex: 2, price: 10.3, cumVolume: 0, cumTurnover: 5000 },
+      ],
+    };
+    const series = buildIntradayAverageSeries(snapshot);
+    expect(series).toHaveLength(241);
+    expect(series[1]).toBeCloseTo(10);
+    expect(series[2]).toBeCloseTo(10.2);
+    expect(series[3]).toBeNull();
+    expect(buildIntradayAverageSeries(null).every((v) => v === null)).toBe(true);
+  });
+
+  it('quantizes bounds to 5% steps around preClose when actual movement is small', () => {
+    const bounds = resolveIntradayAxisBounds({
+      preClose: 10,
+      priceLimitPct: 10,
+      priceSeries: [10.1, null],
+    });
+    expect(bounds).toMatchObject({ pctMin: -5, pctMax: 5, limitPct: 10 });
+    expect(bounds?.priceMin).toBeCloseTo(9.5);
+    expect(bounds?.priceMax).toBeCloseTo(10.5);
+
+    // 20% 板块：2.5% 波动 → ±5%，不撑到上限或 16%
+    const bounds20 = resolveIntradayAxisBounds({
+      preClose: 20,
+      priceLimitPct: 20,
+      priceSeries: [20.5, null],
+    });
+    expect(bounds20).toMatchObject({ pctMin: -5, pctMax: 5 });
+    expect(bounds20?.priceMin).toBeCloseTo(19);
+    expect(bounds20?.priceMax).toBeCloseTo(21);
+
+    // 20% 板块按 5% 一档逐级放大：>5%→10%、>10%→15%、>15%→20%
+    const bucket = (price: number, preClose = 20) =>
+      resolveIntradayAxisBounds({ preClose, priceLimitPct: 20, priceSeries: [price] })?.pctMax;
+    expect(bucket(21.01)).toBe(10); // 5.05%
+    expect(bucket(22.0)).toBe(10); // 10%
+    expect(bucket(22.4)).toBe(15); // 12%
+    expect(bucket(23.0)).toBe(15); // 15%
+    expect(bucket(23.01)).toBe(20); // 15.05%
+    expect(bucket(24.0)).toBe(20); // 20%
+  });
+
+  it('expands bounds with actual movement in 5% buckets and caps at the board limit', () => {
+    const bounds = resolveIntradayAxisBounds({
+      preClose: 10,
+      priceLimitPct: 10,
+      priceSeries: [10.06, 10.6],
+    });
+    expect(bounds?.pctMax).toBe(10);
+    expect(bounds?.priceMin).toBeCloseTo(9);
+    expect(bounds?.priceMax).toBeCloseTo(11);
+
+    const bounds30 = resolveIntradayAxisBounds({
+      preClose: 10,
+      priceLimitPct: 30,
+      priceSeries: [11.6],
+    });
+    expect(bounds30?.pctMax).toBe(20); // 16% → 20% 档（不直接跳到 30%）
+
+    const bounds30Cap = resolveIntradayAxisBounds({
+      preClose: 10,
+      priceLimitPct: 30,
+      priceSeries: [13.2],
+    });
+    expect(bounds30Cap?.pctMax).toBe(30);
+  });
+
+  it('keeps the previous adaptive scale for indices (no fixed limit range)', () => {
+    const bounds = resolveIntradayAxisBounds({
+      preClose: 100,
+      priceLimitPct: null,
+      priceSeries: [101.2, null],
+      averageSeries: [100.5, null],
+    });
+    expect(bounds).toBeNull();
+  });
+
+  it('returns null when preClose is missing or invalid', () => {
+    expect(
+      resolveIntradayAxisBounds({ preClose: null, priceLimitPct: 10, priceSeries: [10] })
+    ).toBeNull();
+    expect(
+      resolveIntradayAxisBounds({ preClose: 0, priceLimitPct: 10, priceSeries: [10] })
+    ).toBeNull();
+  });
+
+  it('renders adaptive fixed bounds, average series, 0% axis labels and previous-close markLine', () => {
+    const priceSeries = new Array<number | null>(241).fill(null);
+    priceSeries[1] = 10.1;
+    priceSeries[2] = 10.2;
+    const averageSeries = new Array<number | null>(241).fill(null);
+    averageSeries[1] = 10.2;
+    const option = buildIntradayLineOption({
+      xLabels: INTRADAY_X_LABELS,
+      priceSeries,
+      averageSeries,
+      priceLimitPct: 10,
+      priceSeriesName: '价格',
+      preClose: 10,
+      name: '测试',
+      lunchSlot: INTRADAY_LUNCH_SLOT,
+      finalSlot: INTRADAY_FINAL_SLOT,
+    }) as any;
+
+    // 最大偏离 2% ≤ 5%，上下限按 5% 档展示 ±5%
+    expect(option.yAxis[0].min).toBeCloseTo(9.5);
+    expect(option.yAxis[0].max).toBeCloseTo(10.5);
+    expect(option.yAxis[0].interval).toBeCloseTo(0.25);
+    expect(option.yAxis[1].min).toBe(-5);
+    expect(option.yAxis[1].max).toBe(5);
+    expect(option.yAxis[1].interval).toBe(2.5);
+    expect(option.yAxis[1].axisLabel.formatter(5)).toContain('+5.00%');
+    expect(option.yAxis[1].axisLabel.formatter(-5)).toContain('-5.00%');
+    expect(option.yAxis[1].axisLabel.formatter(0)).toContain('0.00%');
+    expect(option.series).toHaveLength(4);
+    expect(option.series.map((item: any) => item.name)).toEqual(['价格', '均价', '红线', '绿线']);
+    expect(option.series[1].data[1]).toBe(10.2);
+    expect(option.series[1].connectNulls).toBe(false);
+    // 红线 = 均价 / 0.98848，绿线 = 均价 * 0.98848，线宽 2
+    expect(option.series[2].data[1]).toBeCloseTo(10.2 / 0.98848);
+    expect(option.series[3].data[1]).toBeCloseTo(10.2 * 0.98848);
+    expect(option.series[2].lineStyle.width).toBe(2);
+    expect(option.series[3].lineStyle.width).toBe(2);
+    // 实时分时不再画 MA 水平线，markLine 只保留昨收 0 轴
+    expect(option.series[0].markLine.data).toHaveLength(1);
+    expect(option.series[0].markLine.data.map((d: any) => d.name)).toEqual(['昨收']);
+    const tooltip = option.tooltip.formatter([{ dataIndex: 1 }]);
+    expect(tooltip).toContain('均价: 10.20');
+    expect(tooltip).toContain('+2.00%');
+  });
+
+  it('derives the 0.98848 band lines and CROSS buy/sell arrows', () => {
+    const average = [null, 10, 10, 10, 10];
+    const band = buildIntradayBandSeries(average);
+    expect(band.upper[0]).toBeNull();
+    expect(band.upper[1]).toBeCloseTo(10 / INTRADAY_BAND_FACTOR);
+    expect(band.lower[1]).toBeCloseTo(10 * INTRADAY_BAND_FACTOR);
+
+    const priceSeries = [null, 9.8, 10.0, 10.2, 10.0];
+    const signals = buildIntradayBandSignals({
+      priceSeries,
+      upperSeries: band.upper,
+      lowerSeries: band.lower,
+    });
+    expect(signals).toHaveLength(2);
+    expect(signals[0]).toMatchObject({ index: 2, kind: 'buy', value: band.lower[2] });
+    expect(signals[1]).toMatchObject({ index: 4, kind: 'sell', value: band.upper[4] });
+
+    const option = buildIntradayLineOption({
+      xLabels: INTRADAY_X_LABELS,
+      priceSeries,
+      averageSeries: average,
+      priceLimitPct: null,
+      priceSeriesName: '价格',
+      preClose: 10,
+      name: '测试',
+      lunchSlot: INTRADAY_LUNCH_SLOT,
+      finalSlot: INTRADAY_FINAL_SLOT,
+    }) as any;
+    const names = option.series.map((item: any) => item.name);
+    expect(names).toEqual(['价格', '均价', '红线', '绿线', '买入信号', '卖出信号']);
+    const buy = option.series.find((item: any) => item.name === '买入信号');
+    const sell = option.series.find((item: any) => item.name === '卖出信号');
+    expect(buy.symbol).toBe('arrow');
+    expect(buy.symbolRotate).toBe(0);
+    expect(buy.data[0].value[0]).toBe(INTRADAY_X_LABELS[2]);
+    expect(buy.data[0].value[1]).toBeCloseTo(band.lower[2] as number);
+    expect(sell.symbolRotate).toBe(180);
+    expect(sell.data[0].value[0]).toBe(INTRADAY_X_LABELS[4]);
+    expect(sell.data[0].value[1]).toBeCloseTo(band.upper[4] as number);
+    // 指数不固定涨跌幅区间：保持原来的自适应 scale
+    expect(option.yAxis[0].min).toBeUndefined();
+    expect(option.yAxis[0].max).toBeUndefined();
+    expect(option.yAxis[0].scale).toBe(true);
+    expect(option.yAxis[1].min).toBeUndefined();
+    expect(option.yAxis[1].scale).toBe(true);
   });
 });

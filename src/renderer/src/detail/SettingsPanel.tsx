@@ -1,3 +1,4 @@
+import { FusionPositions } from "./FusionPositions";
 import { useEffect, useRef, useState } from 'react';
 import {
   ALLOWED_SLOPE_WINDOWS,
@@ -99,6 +100,7 @@ export function SettingsPanel({
   const [healthResult, setHealthResult] = useState<ProviderHealthStatus | null>(null);
 
   const [retention, setRetention] = useState<DatabaseRetentionStats | null>(null);
+  const [fusionConfig, setFusionConfig] = useState<import('../../../shared/types').FusionStrategyConfig | null>(null);
 
   useEffect(() => {
     if (monitorConfig) {
@@ -118,6 +120,7 @@ export function SettingsPanel({
   const loadStorageAndSecret = () => {
     void window.api.getSecretStatus().then(setSecretStatus).catch(() => {});
     void window.api.getDatabaseRetentionStats().then(setRetention).catch(() => {});
+    void window.api.getFusionConfig().then(setFusionConfig).catch(() => {});
   };
 
   useEffect(() => {
@@ -271,10 +274,19 @@ export function SettingsPanel({
     }
   };
 
+  const [activeSetting, setActiveSetting] = useState<'market' | 'alerts' | 'fusion' | 'appearance' | 'data'>('market');
+
   const opacityPct = Math.round((shell?.settings.hudOpacity ?? 0.9) * 100);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+    <div className="settings-layout">
+      <nav className="settings-sidebar" aria-label="设置分类">
+        {[['market', '行情与指数'], ['alerts', '提醒与阈值'], ['fusion', 'Fusion 做T'], ['appearance', '外观与窗口'], ['data', '数据与存储']].map(([key, label]) => (
+          <button key={key} type="button" className={`settings-nav-item ${activeSetting === key ? 'active' : ''}`} onClick={() => setActiveSetting(key as typeof activeSetting)}>{label}</button>
+        ))}
+      </nav>
+      <main className="settings-content">
+      {activeSetting === 'market' && <>
       {/* 0. 大盘与可选扩展指数展示配置 */}
       <section className="panel-card">
         <h2 className="panel-title">
@@ -347,6 +359,8 @@ export function SettingsPanel({
         </div>
       </section>
 
+      </>}
+      {activeSetting === 'alerts' && <>
       {/* 1. 行情轮询与放缩量/斜率告警参数 */}
       <section className="panel-card">
         <h2 className="panel-title">
@@ -560,6 +574,8 @@ export function SettingsPanel({
         )}
       </section>
 
+      </>}
+      {activeSetting === 'data' && <>
       {/* 2. 同花顺 Fuyao API Key 安全管理 */}
       <section className="panel-card">
         <h2 className="panel-title">
@@ -648,6 +664,8 @@ export function SettingsPanel({
         </div>
       </section>
 
+      </>}
+      {activeSetting === 'appearance' && <>
       {/* 3. 桌面外壳与老板键 */}
       <section className="panel-card">
         <h2 className="panel-title">
@@ -799,6 +817,30 @@ export function SettingsPanel({
         </div>
       </section>
 
+      </>}
+      {activeSetting === 'fusion' && <>
+      <section className="panel-card">
+        <h2 className="panel-title">Fusion 做 T 研究策略</h2>
+        {fusionConfig && <div className="setting-row">
+          <div><div>启用盘中做 T 研究</div><div className="setting-desc">策略与弹窗开关仅保存偏好，盘中引擎尚未接入</div></div>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <select className="text-input" aria-label="策略预设" value={fusionConfig.preset} onChange={(e) => {
+              const preset = e.target.value as 'high_avg_ref' | 'same_freq';
+              void window.api.updateFusionConfig({ preset }).then(() => setFusionConfig({ ...fusionConfig, preset })).catch(() => {});
+            }}><option value="high_avg_ref">高均线参考</option><option value="same_freq">低回撤同频</option></select>
+            <label><input type="checkbox" checked={fusionConfig.popupWindowEnabled} onChange={(e) => {
+              const popupWindowEnabled = e.target.checked;
+              void window.api.updateFusionConfig({ popupWindowEnabled }).then(() => setFusionConfig({ ...fusionConfig, popupWindowEnabled })).catch(() => {});
+            }} /> 允许策略弹窗</label>
+            <label><input type="checkbox" checked={fusionConfig.enabled} onChange={(e) => {
+              const enabled = e.target.checked;
+              void window.api.updateFusionConfig({ enabled }).then(() => setFusionConfig({ ...fusionConfig, enabled })).catch(() => {});
+            }} /> 启用做 T 策略</label>
+          </div>
+        </div>}
+        <FusionPositions />
+      </section>
+
       {/* 4. 本地 SQLite 30 交易日留存统计 */}
       <section className="panel-card">
         <h2 className="panel-title">
@@ -833,6 +875,8 @@ export function SettingsPanel({
           <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>正在读取统计…</div>
         )}
       </section>
+      </>}
+      </main>
     </div>
   );
 }

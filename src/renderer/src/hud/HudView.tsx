@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { HUD_MINIMAL_WATCHLIST_LIMIT, MARKET_TOTAL_SYMBOL } from '../../../shared/constants';
 import { getAlertDirectionMeta } from '../../../shared/alertDirection';
+import { evaluateVolumePriceQuadrant } from '../../../core/volumePriceQuadrant';
 import type {
   AlertDirection,
   AlertDispatchPayload,
@@ -21,6 +22,8 @@ import {
   formatSlopeTrend,
   formatTurnover,
   formatVolumeState,
+  formatVolumePriceQuadrant,
+  formatDirectVolumePriceQuadrant,
   getSignedToneClass,
   resolveSymbolChangePct,
   resolveSymbolPrice,
@@ -28,6 +31,17 @@ import {
 } from '../utils/format';
 
 const PULSE_DURATION_MS = 6000;
+
+function resolveQuadrantBadge(item: SymbolEnergySnapshot | null | undefined) {
+  if (!item) return null;
+  return formatDirectVolumePriceQuadrant(item.metrics?.volumeState, item.quote?.changePct, item.degraded) ?? formatVolumePriceQuadrant(evaluateVolumePriceQuadrant({
+    volumeState: item.metrics?.volumeState,
+    price: item.quote?.price,
+    changePct: item.quote?.changePct,
+    prevClose: item.quote?.prevClose,
+    degraded: item.degraded,
+  }));
+}
 
 /**
  * HUD 告警横幅正文：放量/缩量展示斜率与区间倍数，回踩到位展示形态描述。
@@ -199,8 +213,8 @@ export function HudContent({
           {/* 极简核心：沪深总成交 */}
           <div
             className="hud-hero hud-hero-minimal no-drag"
-            onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'chart' })}
-            title="点击展开两市分时能量对比图"
+            onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'intraday' })}
+            title="点击展开实时能量看板（分时线）"
           >
             <div className="hud-hero-top">
               <span className="hud-hero-label">沪深总成交</span>
@@ -250,14 +264,15 @@ export function HudContent({
                 const price = resolveSymbolPrice(item);
                 const pct = resolveSymbolChangePct(item);
                 const turnover = resolveSymbolTurnover(item);
-                const badge = formatVolumeState(item.metrics?.volumeState);
+                const badge = formatVolumeState(item.metrics?.volumeState, pct);
+                const quadrant = resolveQuadrantBadge(item);
                 const toneClass = getSignedToneClass(pct);
                 return (
                   <div
                     key={item.symbol}
                     className="hud-quote-row hud-quote-row-minimal"
-                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
-                    title={`点击查看 ${item.name} (${item.symbol}) 分时能量图`}
+                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'intraday' })}
+                    title={`点击查看 ${item.name} (${item.symbol}) 实时分时图`}
                   >
                     <div className="hud-quote-name">
                       <span className="quote-title">{item.name}</span>
@@ -268,9 +283,9 @@ export function HudContent({
                       {turnover !== null ? formatTurnover(turnover) : '降级'}
                     </span>
                     <span
-                      className={`badge badge-compact badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}
+                      className={`badge badge-compact ${quadrant ? `quadrant-badge quadrant-${quadrant.label === '放量上涨' ? 'strong-up' : quadrant.label === '缩量下跌' ? 'strong-down' : quadrant.tone}` : `badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}`}
                     >
-                      {item.degraded && turnover === null ? '降级' : badge.label}
+                      {item.degraded && turnover === null ? '降级' : quadrant?.label ?? badge.label}
                     </span>
                   </div>
                 );
@@ -304,7 +319,7 @@ export function HudContent({
         <header className="hud-header drag-region">
           <div className="hud-brand">
             <span className={`status-dot ${statusDotClass}`} />
-            <span>A 股能量看板</span>
+            <span>主能量看板</span>
             {replay ? (
               <span className="badge badge-warn">
                 回放 {replay.tradeDate} {replay.currentTimeLabel}
@@ -346,7 +361,7 @@ export function HudContent({
               type="button"
               className="icon-btn"
               title="展开详情浮层"
-              onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'chart' })}
+              onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'intraday' })}
             >
               详
             </button>
@@ -424,8 +439,8 @@ export function HudContent({
         {/* 核心 Hero 区：沪深两市总成交额 + 同比 + 预测全天 + 趋势斜率脉冲 */}
         <div
           className="hud-hero no-drag"
-          onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'chart' })}
-          title="点击展开两市分时能量对比图"
+          onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'intraday' })}
+          title="点击展开实时能量看板（分时线）"
         >
           <div className="hud-hero-top">
             <span className="hud-hero-label">沪深两市总成交额（沪+深，不含北证）</span>
@@ -468,14 +483,15 @@ export function HudContent({
                 const price = resolveSymbolPrice(item);
                 const pct = resolveSymbolChangePct(item);
                 const turnover = resolveSymbolTurnover(item);
-                const badge = formatVolumeState(item.metrics?.volumeState);
+                const badge = formatVolumeState(item.metrics?.volumeState, pct);
+                const quadrant = resolveQuadrantBadge(item);
                 const toneClass = getSignedToneClass(pct);
                 return (
                   <div
                     key={item.symbol}
                     className="hud-quote-row"
-                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
-                    title={`点击查看 ${item.name} 分时对比图`}
+                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'intraday' })}
+                    title={`点击查看 ${item.name} 实时分时图`}
                   >
                     <div className="hud-quote-name">
                       <span className="quote-title">{item.name}</span>
@@ -486,8 +502,8 @@ export function HudContent({
                     <span className="hud-quote-turn">
                       {turnover !== null ? formatTurnover(turnover) : '降级'}
                     </span>
-                    <span className={`badge badge-compact badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}>
-                      {item.degraded && turnover === null ? '降级' : badge.label}
+                    <span className={`badge badge-compact ${quadrant ? `quadrant-badge quadrant-${quadrant.label === '放量上涨' ? 'strong-up' : quadrant.label === '缩量下跌' ? 'strong-down' : quadrant.tone}` : `badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}`}>
+                      {item.degraded && turnover === null ? '降级' : quadrant?.label ?? badge.label}
                     </span>
                   </div>
                 );
@@ -530,14 +546,15 @@ export function HudContent({
                   const price = resolveSymbolPrice(item);
                   const pct = resolveSymbolChangePct(item);
                   const turnover = resolveSymbolTurnover(item);
-                  const badge = formatVolumeState(item.metrics?.volumeState);
+                  const badge = formatVolumeState(item.metrics?.volumeState, pct);
+                const quadrant = resolveQuadrantBadge(item);
                   const toneClass = getSignedToneClass(pct);
                   return (
                     <div
                       key={item.symbol}
                       className="hud-quote-row"
-                      onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
-                      title={`点击查看 ${item.name} (${item.symbol}) 分时能量图`}
+                      onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'intraday' })}
+                      title={`点击查看 ${item.name} (${item.symbol}) 实时分时图`}
                     >
                       <div className="hud-quote-name">
                         <span className="quote-title">{item.name}</span>
@@ -549,9 +566,9 @@ export function HudContent({
                         {turnover !== null ? formatTurnover(turnover) : '降级'}
                       </span>
                       <span
-                        className={`badge badge-compact badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}
+                        className={`badge badge-compact ${quadrant ? `quadrant-badge quadrant-${quadrant.label === '放量上涨' ? 'strong-up' : quadrant.label === '缩量下跌' ? 'strong-down' : quadrant.tone}` : `badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}`}
                       >
-                        {item.degraded && turnover === null ? '降级' : badge.label}
+                        {item.degraded && turnover === null ? '降级' : quadrant?.label ?? badge.label}
                       </span>
                     </div>
                   );

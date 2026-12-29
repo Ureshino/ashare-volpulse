@@ -44,6 +44,14 @@ export function buildAlertNotification(
   event: AlertEventInput,
   isSimulated: boolean
 ): Omit<NativeNotificationRequest, 'silent'> {
+  if (event.eventType === 'FUSION_BUY' || event.eventType === 'FUSION_SELL') {
+    const meta = event.fusionMeta;
+    return {
+      title: `${event.eventType === 'FUSION_BUY' ? '📈 Fusion 买入候选' : '📉 Fusion 卖出候选'} · ${event.name}`,
+      body: meta?.ruleSummary ?? event.message,
+      symbol: event.symbol,
+    };
+  }
   const dirLabel = getAlertDirectionLabel(event.direction);
   const prefix = isSimulated
     ? '【模拟测试】'
@@ -101,6 +109,13 @@ export class AlertDispatcher {
     this.nowFn = options.nowFn ?? Date.now;
     this.sendNativeNotification =
       options.sendNativeNotification ?? ((req) => this.sendElectronNotification(req));
+  }
+
+  /** 研究策略提示，仅发送系统通知，不写入实盘告警历史。 */
+  notifyResearch(title: string, body: string, symbol?: string): void {
+    try { this.sendNativeNotification({ title: `📊 ${title}`, body, symbol, silent: true }); } catch (err: unknown) {
+      console.error('[alerts] Failed to display research notification:', err instanceof Error ? err.message : String(err));
+    }
   }
 
   dispatch(event: AlertEventInput, options?: { isSimulated?: boolean }): AlertDispatchPayload {
