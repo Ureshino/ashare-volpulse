@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { recordFusion } from './storage/fusionManual';
 import { app, ipcMain, safeStorage } from 'electron';
 import { getMarketPhase, getPrevTradingDate, getShanghaiParts } from '../core/tradingClock';
 import {
@@ -124,7 +125,12 @@ function broadcastMarketState(state: MarketDashboardState): void {
 }
 
 function handleAlertTriggered(event: AlertEventInput): void {
-  alertDispatcher?.dispatch(event);
+  if (event.eventType === 'FUSION_BUY' || event.eventType === 'FUSION_SELL') database?.insertFusionTrade(event);
+  const dispatched = alertDispatcher?.dispatch(event);
+  if (dispatched && (event.eventType === 'FUSION_BUY' || event.eventType === 'FUSION_SELL')) {
+    const action = event.eventType === 'FUSION_BUY' ? '买入候选' : '卖出候选';
+    alertDispatcher?.notifyResearch(`Fusion ${action} · ${event.name}`, event.fusionMeta?.ruleSummary ?? event.message, event.symbol);
+  }
 }
 
 function applyAutoLaunchSetting(enabled: boolean): boolean {
@@ -380,6 +386,23 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.STRATEGY_GET_ETF_T_SIGNALS, () => replayEngine?.getEtfTSignals() ?? []);
   ipcMain.handle(IPC_CHANNELS.STRATEGY_GET_ETF_T_SUMMARY, () => replayEngine?.getEtfTSummary() ?? { tradeCount: 0, totalReturn: 0, winRate: null, maxDrawdown: 0, averageReturn: null });
+  ipcMain.handle(IPC_CHANNELS.FUSION_GET_CONFIG, () => monitorSettingsStore?.load().fusionStrategy);
+  ipcMain.handle(IPC_CHANNELS.FUSION_UPDATE_CONFIG, (_event, patch: Record<string, unknown>) => {
+    if (!monitorSettingsStore) throw new Error('MonitorSettingsStore is not initialized.');
+    const current = monitorSettingsStore.load();
+    const next = monitorSettingsStore.update({ fusionStrategy: { ...(current.fusionStrategy ?? {}), ...patch } } as never);
+    windowManager?.broadcast(IPC_CHANNELS.MONITOR_CONFIG_UPDATED, next);
+    return next.fusionStrategy;
+  });
+  ipcMain.handle(IPC_CHANNELS.FUSION_GET_POSITIONS, () => database?.getFusionPositions() ?? []);
+  ipcMain.handle(IPC_CHANNELS.FUSION_GET_TRADES, () => database?.getFusionTrades() ?? []);
+  ipcMain.handle(IPC_CHANNELS.FUSION_DELETE_TRADE, (_event, id: number) => { if (!database || !Number.isInteger(id)) throw new Error('无效的做T记录'); database.deleteFusionTrade(id); });
+  ipcMain.handle(IPC_CHANNELS.FUSION_DELETE_SYMBOL_TRADES, (_event, symbol: string) => { if (!database || typeof symbol !== 'string') throw new Error('无效的标的'); database.deleteFusionSymbolTrades(symbol); });
+  ipcMain.handle(IPC_CHANNELS.FUSION_DELETE_POSITION, (_event, symbol: string) => { if (!database || typeof symbol !== 'string') throw new Error('无效的标的'); database.deleteFusionPosition(symbol); });
+  ipcMain.handle(IPC_CHANNELS.FUSION_MANUAL, (_event, action: import('../shared/types').FusionManualAction) => {
+    if (!database || replayEngine) throw new Error('当前无法修改研究持仓，回放期间仅可查看');
+    return recordFusion(database, action);
+  });
 
   ipcMain.handle(IPC_CHANNELS.MONITOR_GET_CONFIG, (): MonitorConfig => {
     if (!monitorSettingsStore) {

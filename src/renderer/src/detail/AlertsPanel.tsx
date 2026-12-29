@@ -37,13 +37,14 @@ export function AlertsPanel({
   onSimulate,
   onJumpToChart,
 }: AlertsPanelProps) {
-  const [filter, setFilter] = useState<'ALL' | AlertDirection>('ALL');
+  const [filter, setFilter] = useState<'ALL' | AlertDirection | 'FUSION'>('ALL');
   const [readFilter, setReadFilter] = useState<AlertReadFilter>('ALL');
 
   const unreadCount = alerts.reduce((cnt, item) => cnt + (item.isRead ? 0 : 1), 0);
 
   const filtered = alerts.filter((item) => {
-    if (filter !== 'ALL' && item.direction !== filter) return false;
+    if (filter === 'FUSION' && item.eventType !== 'FUSION_BUY' && item.eventType !== 'FUSION_SELL') return false;
+    if (filter !== 'ALL' && filter !== 'FUSION' && item.direction !== filter) return false;
     if (readFilter === 'UNREAD' && item.isRead) return false;
     if (readFilter === 'READ' && !item.isRead) return false;
     return true;
@@ -55,7 +56,7 @@ export function AlertsPanel({
         <span>
           {scope === 'today'
             ? `当日异动事件流${tradeDate ? ` (${tradeDate})` : ''}`
-            : '全部历史异动事件流'}
+            : '近三交易日异动事件流'}
           （点击记录可跳转图表并标为已读）
         </span>
         <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -127,6 +128,7 @@ export function AlertsPanel({
             >
               当日回踩到位
             </button>
+            <button type="button" className={`seg-btn ${filter === 'FUSION' ? 'active' : ''}`} onClick={() => setFilter('FUSION')}>Fusion</button>
           </div>
           <button
             type="button"
@@ -187,6 +189,7 @@ export function AlertsPanel({
             const isReplay = item.message.startsWith(REPLAY_ALERT_PREFIX);
             const isSim = item.message.startsWith(SIMULATED_ALERT_PREFIX);
             const meta = getAlertDirectionMeta(item.direction);
+            const fusionLabel = item.eventType === 'FUSION_BUY' ? 'Fusion 买入候选' : item.eventType === 'FUSION_SELL' ? 'Fusion 卖出候选' : null;
             return (
               <div
                 key={item.id}
@@ -202,7 +205,7 @@ export function AlertsPanel({
                 <div className="alert-row-head">
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     {!item.isRead && <span className="unread-dot" aria-label="未读" />}
-                    <span className={`badge ${meta.badgeClass}`}>{meta.label}</span>
+                    <span className={`badge ${meta.badgeClass}`}>{fusionLabel ?? meta.label}</span>
                     <span
                       className={`badge badge-compact ${item.isRead ? 'badge-muted' : 'badge-unread'}`}
                     >
@@ -233,7 +236,9 @@ export function AlertsPanel({
                     </span>
                   </div>
                 </div>
-                {item.direction === 'PULLBACK' ? (
+                {fusionLabel ? (
+                  <div className="fusion-alert-detail"><div className="alert-row-meta">规则：{item.fusionMeta?.ruleSummary ?? item.message}</div><div className="alert-row-meta">触发价 {item.fusionMeta?.triggerPrice ?? '—'} · VWAP {item.fusionMeta?.vwap ?? '—'} · 止损价 {item.fusionMeta?.stopLossPrice ?? '—'}</div><div className="alert-row-meta">失效条件：{item.fusionMeta?.invalidation ?? '—'}</div></div>
+                ) : item.direction === 'PULLBACK' ? (
                   <div className="alert-row-meta">15/30 分钟级别回踩自身 MA55 后止跌</div>
                 ) : (
                   <div className="alert-row-meta">

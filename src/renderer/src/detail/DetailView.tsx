@@ -10,7 +10,7 @@ import type {
   MonitorConfig,
   WatchlistItemRow,
 } from '../../../shared/types';
-import type { EtfTSignal } from '../../../core/etfTStrategy';
+import { evaluateVolumePriceQuadrant } from '../../../core/volumePriceQuadrant';
 import {
   formatClockTime,
   formatPhaseLabel,
@@ -19,6 +19,8 @@ import {
   formatSignedTurnover,
   formatTurnover,
   formatVolumeState,
+  formatVolumePriceQuadrant,
+  formatDirectVolumePriceQuadrant,
   getSignedToneClass,
   resolveSymbolChangePct,
   resolveSymbolPrice,
@@ -29,6 +31,7 @@ import { EnergyDualChart } from './EnergyDualChart';
 import { IntradayView } from './IntradayView';
 import { SettingsPanel } from './SettingsPanel';
 import { WatchlistPanel } from './WatchlistPanel';
+import { FusionPositionsPage } from './FusionPositionsPage';
 
 const MANAGED_INDEX_SET = new Set<string>(ALL_INDEX_SYMBOLS);
 
@@ -38,8 +41,6 @@ export function DetailView() {
   const [monitorConfig, setMonitorConfig] = useState<MonitorConfig | null>(null);
   const [watchlistRows, setWatchlistRows] = useState<WatchlistItemRow[]>([]);
   const [alerts, setAlerts] = useState<AlertEventRow[]>([]);
-  const [etfSignals, setEtfSignals] = useState<EtfTSignal[]>([]);
-  const [etfSummary, setEtfSummary] = useState<{ tradeCount: number; totalReturn: number; winRate: number | null; maxDrawdown: number; averageReturn: number | null } | null>(null);
   const [alertScope, setAlertScope] = useState<AlertHistoryScope>('today');
   const [activeTab, setActiveTab] = useState<DetailTab>('intraday');
   const [selectedSymbol, setSelectedSymbol] = useState<string>(MARKET_TOTAL_SYMBOL);
@@ -60,7 +61,12 @@ export function DetailView() {
     const resolvedScope = scope ?? alertScopeRef.current;
     const resolvedDate = resolvedScope === 'today' ? (tradeDate ?? activeTradeDateRef.current) : undefined;
     void window.api
-      .getRecentAlerts(resolvedDate, 150)
+      .getRecentAlerts(resolvedDate, 500)
+      .then((rows) => {
+        if (resolvedScope !== 'all') return rows;
+        const dates = [...new Set(rows.map((row) => row.tradeDate))].sort().reverse().slice(0, 3);
+        return rows.filter((row) => dates.includes(row.tradeDate));
+      })
       .then(setAlerts)
       .catch(() => {});
   }, []);
@@ -132,8 +138,6 @@ export function DetailView() {
         lastReplayStepRef.current = -1;
       }
       setMarket(next);
-      if (next.status.replay?.active) void window.api.getEtfTSignals().then(setEtfSignals).catch(() => {});
-      if (next.status.replay?.active) void window.api.getEtfTSummary().then(setEtfSummary).catch(() => {});
     });
     const unsubShell = window.api.onShellStateUpdated((next) => applyShellState(next, false));
     const unsubMonitor = window.api.onMonitorConfigUpdated(setMonitorConfig);
@@ -310,7 +314,8 @@ export function DetailView() {
       ? market?.marketTotal.degradedReason ?? null
       : selectedSnapshot?.degradedReason ?? null;
 
-  const volBadge = formatVolumeState(metrics?.volumeState);
+  const volBadge = formatVolumeState(metrics?.volumeState, selectedSnapshot?.quote?.changePct);
+  const quadrantBadge = formatDirectVolumePriceQuadrant(metrics?.volumeState, selectedSnapshot?.quote?.changePct, selectedSnapshot?.degraded) ?? formatVolumePriceQuadrant(evaluateVolumePriceQuadrant({ volumeState: metrics?.volumeState, price: selectedSnapshot?.quote?.price, changePct: selectedSnapshot?.quote?.changePct, prevClose: selectedSnapshot?.quote?.prevClose, degraded: selectedSnapshot?.degraded }));
 
   /** 标的切换胶囊：沪深两市 + 四大指数 + 全部自选股（分时能量页与分时线页共用） */
   const symbolPills = (
@@ -382,6 +387,7 @@ export function DetailView() {
             >
               分时能量
             </button>
+              <button type="button" className={`tab-btn ${activeTab === 'fusion' ? 'active' : ''}`} onClick={() => setActiveTab('fusion')}>Fusion 持仓</button>
             <button
               type="button"
               className={`tab-btn ${activeTab === 'watchlist' ? 'active' : ''}`}
@@ -467,7 +473,7 @@ export function DetailView() {
                         降级
                       </span>
                     )}
-                    <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>
+                    {quadrantBadge ? <span className={`badge quadrant-badge quadrant-${quadrantBadge.label === '放量上涨' ? 'strong-up' : quadrantBadge.label === '缩量下跌' ? 'strong-down' : quadrantBadge.tone}`} title="量价四象限">{quadrantBadge.label}</span> : <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>}
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -559,25 +565,7 @@ export function DetailView() {
               onModalOpenChange={handleModalOpenChange}
             />
           )}
-
-          {activeTab === 'intraday' && replay?.active && (
-            <section className="panel-card compact-card">
-              <div className="detail-symbol-head"><strong>ETF 做 T 策略信号</strong><span className="muted-mono">研究模式 · 最近 {Math.min(etfSignals.length, 20)} 条</span></div>
-              {etfSignals.length === 0 ? <div className="muted-mono">暂无策略信号</div> : <div className="strategy-signal-list">
-                {etfSignals.slice(-20).reverse().map((signal, index) => (
-                  <div className="strategy-signal-row" key={`${signal.symbol}-${signal.minuteIndex}-${index}`}>
-                    <span>{signal.symbol}</span><strong className={signal.direction === 'LONG_T' ? 'tone-up' : 'tone-down'}>{signal.direction === 'LONG_T' ? '正T' : '反T'}</strong><span>分钟 {signal.minuteIndex}</span><span>{signal.score}分</span><span className="muted-mono">{signal.reasons.join(' · ')}</span>
-                  </div>
-                ))}
-              </div>}
-              {etfSummary && <div className="metric-grid strategy-summary-grid">
-                <div className="metric-item"><div className="metric-label">模拟交易次数</div><div className="metric-value">{etfSummary.tradeCount}</div></div>
-                <div className="metric-item"><div className="metric-label">累计净收益</div><div className={`metric-value ${getSignedToneClass(etfSummary.totalReturn * 100)}`}>{formatSignedPct(etfSummary.totalReturn * 100, 2)}</div></div>
-                <div className="metric-item"><div className="metric-label">胜率</div><div className="metric-value">{etfSummary.winRate === null ? '—' : formatSignedPct(etfSummary.winRate * 100, 1)}</div></div>
-                <div className="metric-item"><div className="metric-label">最大回撤</div><div className="metric-value tone-down">{formatSignedPct(etfSummary.maxDrawdown * 100, 2)}</div></div>
-              </div>}
-            </section>
-          )}
+          {activeTab === 'fusion' && <FusionPositionsPage market={market} onJumpToChart={handleJumpToChart} />}
 
           {activeTab === 'alerts' && (
             <AlertsPanel

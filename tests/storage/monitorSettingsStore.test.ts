@@ -60,6 +60,7 @@ describe('MonitorSettingsStore', () => {
       cooldownMinutes: 8,
       enabledCoreIndices: ['000001.SH', '399001.SZ', '399006.SZ', '000680.SH'],
       enabledOptionalIndices: [],
+      fusionStrategy: expect.any(Object),
     });
 
     // 模拟重启重新加载

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { HUD_MINIMAL_WATCHLIST_LIMIT, MARKET_TOTAL_SYMBOL } from '../../../shared/constants';
 import { getAlertDirectionMeta } from '../../../shared/alertDirection';
+import { evaluateVolumePriceQuadrant } from '../../../core/volumePriceQuadrant';
 import type {
   AlertDirection,
   AlertDispatchPayload,
@@ -21,6 +22,8 @@ import {
   formatSlopeTrend,
   formatTurnover,
   formatVolumeState,
+  formatVolumePriceQuadrant,
+  formatDirectVolumePriceQuadrant,
   getSignedToneClass,
   resolveSymbolChangePct,
   resolveSymbolPrice,
@@ -28,6 +31,17 @@ import {
 } from '../utils/format';
 
 const PULSE_DURATION_MS = 6000;
+
+function resolveQuadrantBadge(item: SymbolEnergySnapshot | null | undefined) {
+  if (!item) return null;
+  return formatDirectVolumePriceQuadrant(item.metrics?.volumeState, item.quote?.changePct, item.degraded) ?? formatVolumePriceQuadrant(evaluateVolumePriceQuadrant({
+    volumeState: item.metrics?.volumeState,
+    price: item.quote?.price,
+    changePct: item.quote?.changePct,
+    prevClose: item.quote?.prevClose,
+    degraded: item.degraded,
+  }));
+}
 
 /**
  * HUD 告警横幅正文：放量/缩量展示斜率与区间倍数，回踩到位展示形态描述。
@@ -250,7 +264,8 @@ export function HudContent({
                 const price = resolveSymbolPrice(item);
                 const pct = resolveSymbolChangePct(item);
                 const turnover = resolveSymbolTurnover(item);
-                const badge = formatVolumeState(item.metrics?.volumeState);
+                const badge = formatVolumeState(item.metrics?.volumeState, pct);
+                const quadrant = resolveQuadrantBadge(item);
                 const toneClass = getSignedToneClass(pct);
                 return (
                   <div
@@ -268,9 +283,9 @@ export function HudContent({
                       {turnover !== null ? formatTurnover(turnover) : '降级'}
                     </span>
                     <span
-                      className={`badge badge-compact badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}
+                      className={`badge badge-compact ${quadrant ? `quadrant-badge quadrant-${quadrant.label === '放量上涨' ? 'strong-up' : quadrant.label === '缩量下跌' ? 'strong-down' : quadrant.tone}` : `badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}`}
                     >
-                      {item.degraded && turnover === null ? '降级' : badge.label}
+                      {item.degraded && turnover === null ? '降级' : quadrant?.label ?? badge.label}
                     </span>
                   </div>
                 );
@@ -304,7 +319,7 @@ export function HudContent({
         <header className="hud-header drag-region">
           <div className="hud-brand">
             <span className={`status-dot ${statusDotClass}`} />
-            <span>A 股能量看板</span>
+            <span>主能量看板</span>
             {replay ? (
               <span className="badge badge-warn">
                 回放 {replay.tradeDate} {replay.currentTimeLabel}
@@ -468,7 +483,8 @@ export function HudContent({
                 const price = resolveSymbolPrice(item);
                 const pct = resolveSymbolChangePct(item);
                 const turnover = resolveSymbolTurnover(item);
-                const badge = formatVolumeState(item.metrics?.volumeState);
+                const badge = formatVolumeState(item.metrics?.volumeState, pct);
+                const quadrant = resolveQuadrantBadge(item);
                 const toneClass = getSignedToneClass(pct);
                 return (
                   <div
@@ -486,8 +502,8 @@ export function HudContent({
                     <span className="hud-quote-turn">
                       {turnover !== null ? formatTurnover(turnover) : '降级'}
                     </span>
-                    <span className={`badge badge-compact badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}>
-                      {item.degraded && turnover === null ? '降级' : badge.label}
+                    <span className={`badge badge-compact ${quadrant ? `quadrant-badge quadrant-${quadrant.label === '放量上涨' ? 'strong-up' : quadrant.label === '缩量下跌' ? 'strong-down' : quadrant.tone}` : `badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}`}>
+                      {item.degraded && turnover === null ? '降级' : quadrant?.label ?? badge.label}
                     </span>
                   </div>
                 );
@@ -530,7 +546,8 @@ export function HudContent({
                   const price = resolveSymbolPrice(item);
                   const pct = resolveSymbolChangePct(item);
                   const turnover = resolveSymbolTurnover(item);
-                  const badge = formatVolumeState(item.metrics?.volumeState);
+                  const badge = formatVolumeState(item.metrics?.volumeState, pct);
+                const quadrant = resolveQuadrantBadge(item);
                   const toneClass = getSignedToneClass(pct);
                   return (
                     <div
@@ -549,9 +566,9 @@ export function HudContent({
                         {turnover !== null ? formatTurnover(turnover) : '降级'}
                       </span>
                       <span
-                        className={`badge badge-compact badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}
+                        className={`badge badge-compact ${quadrant ? `quadrant-badge quadrant-${quadrant.label === '放量上涨' ? 'strong-up' : quadrant.label === '缩量下跌' ? 'strong-down' : quadrant.tone}` : `badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}`}
                       >
-                        {item.degraded && turnover === null ? '降级' : badge.label}
+                        {item.degraded && turnover === null ? '降级' : quadrant?.label ?? badge.label}
                       </span>
                     </div>
                   );

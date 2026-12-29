@@ -87,3 +87,5 @@ describe('renderer format utils', () => {
     });
   });
 });
+
+describe('volume quadrant labels', () => { it('uses directional labels and strong tones', () => { expect(formatVolumeState('EXPANDING', 1)).toEqual({ label: '放量上涨', tone: 'strong-up' }); expect(formatVolumeState('EXPANDING', -1)).toEqual({ label: '放量下跌', tone: 'strong-down' }); expect(formatVolumeState('SHRINKING', -1)).toEqual({ label: '缩量下跌', tone: 'down' }); }); });

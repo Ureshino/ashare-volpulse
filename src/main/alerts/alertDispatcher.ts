@@ -44,6 +44,14 @@ export function buildAlertNotification(
   event: AlertEventInput,
   isSimulated: boolean
 ): Omit<NativeNotificationRequest, 'silent'> {
+  if (event.eventType === 'FUSION_BUY' || event.eventType === 'FUSION_SELL') {
+    const meta = event.fusionMeta;
+    return {
+      title: `${event.eventType === 'FUSION_BUY' ? '📈 Fusion 买入候选' : '📉 Fusion 卖出候选'} · ${event.name}`,
+      body: meta?.ruleSummary ?? event.message,
+      symbol: event.symbol,
+    };
+  }
   const dirLabel = getAlertDirectionLabel(event.direction);
   const prefix = isSimulated
     ? '【模拟测试】'

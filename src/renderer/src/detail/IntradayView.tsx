@@ -7,8 +7,10 @@ import {
   pickIntradayMaSeries,
 } from '../../../shared/kline';
 import type { CollectorStatus, SymbolEnergySnapshot } from '../../../shared/types';
+import { isExchangeFundSymbol } from '../../../shared/constants';
 import { detectPriceVolumeDivergence, evaluateMultiPeriodResonance } from '../../../core/priceVolumeAnalysis';
-import { evaluateEtfTSignal } from '../../../core/etfTStrategy';
+import { evaluateBollResearch } from '../../../core/bollStrategy';
+import { formatDirectVolumePriceQuadrant } from '../utils/format';
 import {
   formatClockTime,
   formatPrice,
@@ -298,6 +300,15 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
   );
 
   const activeState = mode === 'minute' ? minuteState : dayState;
+  const quadrantBadge = formatDirectVolumePriceQuadrant(snapshot?.metrics?.volumeState, snapshot?.quote?.changePct, snapshot?.degraded);
+  const bollSignal = useMemo(() => {
+    const bars = dayState.data?.bars ?? [];
+    const closes = bars.map((bar) => bar.close);
+    const latest = bars[bars.length - 1];
+    if (!latest || !isExchangeFundSymbol(symbol)) return null;
+    const avgVolume = bars.slice(-21, -1).reduce((sum, bar) => sum + (bar.volume ?? 0), 0) / Math.max(1, Math.min(20, bars.length - 1));
+    return evaluateBollResearch({ closes, currentPrice: latest.close, currentVolume: latest.volume, averageVolume: avgVolume });
+  }, [dayState.data]);
   const activePeriod: KlinePeriod = mode === 'minute' ? minutePeriod : 'day';
 
   // 图表标题右侧的「名称 代码 价格 涨幅」：价格优先实时快照最新价，
@@ -332,12 +343,7 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
     if (dayState.data) periods.set('day', dayState.data.bars);
     if (minuteState.data) periods.set(minutePeriod, minuteState.data.bars);
     const divergence = detectPriceVolumeDivergence(activeState.data?.bars ?? []);
-    const bars = activeState.data?.bars ?? [];
-    const volume = bars.reduce((s, b) => s + (b.volume ?? 0), 0);
-    const vwap = volume > 0 ? bars.reduce((s, b) => s + ((b.high + b.low + b.close) / 3) * (b.volume ?? 0), 0) / volume : null;
-    const isEtf = /^(15|16|51|56|58|159|588)\d{3}\.(SH|SZ)$/.test(symbol);
-    const signal = evaluateEtfTSignal({ symbol, minuteIndex: snapshot?.metrics?.minuteIndex ?? 0, price: snapshot?.quote?.price ?? 0, vwap, priceReturn5Pct: null, ownVolumeMultiple: snapshot?.metrics?.windowMultiple ?? null, marketProjectedSlope5: null, marketRatioPct: snapshot?.metrics?.cumRatioPct ?? null, state: 'IDLE', availableShares: 1, isEtf });
-    return { divergence, resonance: evaluateMultiPeriodResonance(periods), signal };
+    return { divergence, resonance: evaluateMultiPeriodResonance(periods) };
   }, [activeState.data, dayState.data, minuteState.data, minutePeriod, multiPeriodData]);
 
   return (
@@ -372,6 +378,7 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
             </div>
           )}
 
+          {quadrantBadge && <span className={`badge quadrant-badge quadrant-${quadrantBadge.label === '放量上涨' ? 'strong-up' : quadrantBadge.label === '缩量下跌' ? 'strong-down' : quadrantBadge.tone}`} title="量价四象限">{quadrantBadge.label}</span>}
           <button type="button" className="btn btn-sm" onClick={handleRefresh} disabled={refreshDisabled}>
             {activeState.loading ? '刷新中…' : '立即刷新'}
           </button>
@@ -392,7 +399,9 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
             <span className={`intraday-change ${getSignedToneClass(headerQuote.changePct ?? 0)}`}>
               {headerQuote.changePct !== null ? formatSignedPct(headerQuote.changePct, 2) : '—'}
             </span>
+            {quadrantBadge && <span className={`badge quadrant-badge quadrant-${quadrantBadge.label === '放量上涨' ? 'strong-up' : quadrantBadge.label === '缩量下跌' ? 'strong-down' : quadrantBadge.tone}`} title="量价四象限">{quadrantBadge.label}</span>}
           </div>
+          {bollSignal && <span className={`badge badge-compact badge-${bollSignal.action === 'ACCUMULATE' ? 'up' : bollSignal.action === 'REDUCE' ? 'down' : bollSignal.action === 'PAUSE' ? 'down' : 'flat'}`} title={bollSignal.reason}>BOLL·{bollSignal.action === 'ACCUMULATE' ? '缩量下轨' : bollSignal.action === 'REDUCE' ? '上轨减仓' : bollSignal.action === 'PAUSE' ? '暂停加仓' : '观察'}</span>}
         </div>
 
         {mode === 'intraday' && (
@@ -501,11 +510,6 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
             {analysis.divergence.priceChangePct !== null && analysis.divergence.volumeChangePct !== null && (
               <span className="muted-mono">价格 {formatSignedPct(analysis.divergence.priceChangePct, 2)} · 成交量 {formatSignedPct(analysis.divergence.volumeChangePct, 2)}</span>
             )}
-          </div>
-          <div>
-            <span className="muted-mono">ETF 做T研究</span>
-            <strong className={analysis.signal.direction ? 'tone-up' : 'tone-warn'}>{analysis.signal.direction ? `候选${analysis.signal.direction === 'LONG_T' ? '正T' : '反T'}` : analysis.signal.blockedReason ?? '条件未满足'}</strong>
-            <span className="muted-mono">{analysis.signal.reasons.join(' · ') || (analysis.signal.symbol ? '仅研究模式，不自动下单' : '')}</span>
           </div>
           <div>
             <span className="muted-mono">多周期共振</span>
