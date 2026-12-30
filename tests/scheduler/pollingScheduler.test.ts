@@ -66,18 +66,20 @@ function makeSnapshot(params: {
   timestampMs: number;
   turnover: number;
   price?: number;
+  prevClose?: number;
+  changePct?: number;
   source?: ProviderId;
 }): QuoteSnapshot {
   return {
     symbol: params.symbol,
     name: params.name ?? params.symbol,
     price: params.price ?? 3550,
-    prevClose: 3500,
+    prevClose: params.prevClose ?? 3500,
     open: 3510,
     high: 3560,
     low: 3505,
     changeAmt: 50,
-    changePct: 1.43,
+    changePct: params.changePct ?? 1.43,
     volumeShares: 10_000_000,
     turnover: params.turnover,
     tradeDate: params.tradeDate,
@@ -1798,120 +1800,627 @@ describe('PollingScheduler', () => {
     }
   });
 
-  it('scans pullback hits for watchlist symbols in LIVE session and reports each symbol once per day', async () => {
+  it('enforces global alertsEnabled=false master switch on watchlist stocks and sanitizes dirty customThresholdsJson', async () => {
     const db = new AppDatabase(':memory:');
-    const tradeDate = '2026-11-24';
-    const nowMs = shanghaiToTimestampMs(tradeDate, 10, 35, 15);
+    try {
+      const today = '2026-11-25';
+      const prev = '2026-11-24';
+      const nowMs = shanghaiToTimestampMs(today, 9, 45, 59); // minuteIndex = 15
 
-    db.upsertWatchlistItem({
-      symbol: '600000.SH',
-      name: '浦发银行',
-      sortOrder: 0,
-      alertEnabled: true,
-      customThresholdsJson: null,
-    });
+      db.upsertTradingDays([
+        { date: prev, isOpen: true },
+        { date: today, isOpen: true },
+      ]);
+      db.setSetting('calendar.lastSyncedDate', today);
 
-    const primary = createFakeProvider('tencent', {
-      fetchIntradayMinutes: vi.fn(async (symbol) => [
-        makeIntradayDay({
-          symbol,
-          tradeDate,
-          barCount: 65,
-          baseTurnoverPerMin: 2e9,
+      // 自选股 600519.SH 单股提醒开启，且模拟含 null/越界/未开放字段的脏 JSON
+      db.upsertWatchlistItem({
+        symbol: '600519.SH',
+        name: '贵州茅台',
+        sortOrder: 0,
+        alertEnabled: true,
+        customThresholdsJson: JSON.stringify({
+          surgeSlopeThreshold: null,
+          coldStartMinutes: 0,
+          slopeWindow: 7,
         }),
-        makeIntradayDay({
-          symbol,
-          tradeDate: '2026-11-23',
-          barCount: 240,
-          baseTurnoverPerMin: 1.5e9,
-        }),
-      ]),
-      fetchBatchSnapshots: vi.fn(async (symbols) => {
-        const map = new Map<string, QuoteSnapshot>();
-        for (const sym of symbols) {
-          map.set(
-            sym,
-            makeSnapshot({ symbol: sym, tradeDate, timestampMs: nowMs, turnover: 133e9 })
-          );
-        }
-        return map;
-      }),
-    });
-
-    // 造 K 线：55 根历史把 MA55 钉在 10 附近，今日先上穿、再回踩、随后止跌
-    const flat = (count: number, close: number, startIndex: number) =>
-      Array.from({ length: count }, (_, i) => {
-        const minuteIndex = startIndex + i;
-        const label = minuteIndexToLabel(Math.min(minuteIndex, 239));
-        return {
-          time: `${tradeDate} ${label}`,
-          open: close,
-          close,
-          high: close,
-          low: close,
-          volume: 1000,
-          amount: 100_000,
-        };
       });
 
-    const todayBars = (prefixTime: string[]) => [
-      { time: `${tradeDate} ${prefixTime[0]}`, open: 10, close: 10.6, high: 10.7, low: 10.3, volume: 1000, amount: 100_000 },
-      { time: `${tradeDate} ${prefixTime[1]}`, open: 10.5, close: 10.1, high: 10.5, low: 10.02, volume: 1000, amount: 100_000 },
-      { time: `${tradeDate} ${prefixTime[2]}`, open: 10.1, close: 10.4, high: 10.5, low: 10.05, volume: 1000, amount: 100_000 },
-    ];
+      // 构造 600519.SH 明显加速放量序列（minuteIndex 10..15 逐步加速放量）
+      const seedSymbol = (sym: string, surge: boolean) => {
+        const prevBars = makeIntradayDay({
+          symbol: sym,
+          tradeDate: prev,
+          barCount: 240,
+          baseTurnoverPerMin: 1e8,
+        });
+        db.upsertIntradayBars(prevBars.bars);
+        db.upsertAuctionSnapshot({
+          symbol: sym,
+          tradeDate: prev,
+          openPrice: 100,
+          auctionTurnover: 1e8,
+          capturedAt: nowMs - 86_400_000,
+        });
 
-    const history = flat(55, 10, 0).map((bar, i) => ({
-      ...bar,
-      time: `${tradeDate} ${minuteIndexToLabel(i)}`,
-    }));
-    const bars5 = [...history, { time: `${tradeDate} 09:35`, open: 10, close: 10.5, high: 10.6, low: 10, volume: 1000, amount: 100_000 }];
-    const bars15 = [...history, ...todayBars(['10:00', '10:15', '10:30'])];
-    const bars30 = [...history, ...todayBars(['10:00', '10:30', '11:00'])];
-
-    const fetchMinuteSpy = vi.fn(async (_symbol: string, period: string) => {
-      const bars = period === 'm5' ? bars5 : period === 'm15' ? bars15 : bars30;
-      return {
-        symbol: '600000.SH',
-        name: '浦发银行',
-        period,
-        bars,
-        preClose: 10,
-        source: 'tencent' as const,
-        degraded: false,
-        degradedReason: null,
+        let cum = 1e8;
+        const todayBars = [];
+        for (let m = 0; m < 15; m++) {
+          const mult = surge && m >= 10 ? 1 + (m - 9) * 0.45 : 1.0;
+          const barTurn = 1e8 * mult;
+          cum += barTurn;
+          todayBars.push({
+            symbol: sym,
+            tradeDate: today,
+            minuteIndex: m,
+            minuteStr: minuteIndexToLabel(m),
+            price: 100,
+            cumVolume: (m + 1) * 1000,
+            cumTurnover: cum,
+            barTurnover: barTurn,
+            source: 'tencent',
+          });
+        }
+        db.upsertIntradayBars(todayBars);
+        db.upsertAuctionSnapshot({
+          symbol: sym,
+          tradeDate: today,
+          openPrice: 100,
+          auctionTurnover: 1e8,
+          capturedAt: nowMs - 600_000,
+        });
+        return cum;
       };
-    });
 
-    const triggered: AlertEventInput[] = [];
-    const scheduler = new PollingScheduler({
-      database: db,
-      primarySnapshotProvider: primary,
-      secondarySnapshotProvider: createFakeProvider('sina'),
-      hithinkProvider: createFakeHithink({ configured: true, tradingDays: [tradeDate] }),
-      primaryIntradayProvider: primary,
-      secondaryIntradayProvider: createFakeProvider('eastmoney'),
-      klineProvider: { fetchMinute: fetchMinuteSpy } as never,
-      nowFn: () => nowMs,
-      sleepFn: async () => {},
-      backfillDelayMs: 0,
-      onAlertTriggered: (ev) => triggered.push(ev),
-    });
+      for (const idx of ['000001.SH', '399106.SZ', '399001.SZ', '399006.SZ', '000680.SH']) {
+        seedSymbol(idx, false);
+      }
+      const stockCumBefore15 = seedSymbol('600519.SH', true);
 
-    await scheduler.tickOnce();
+      const triggered: string[] = [];
+      const primary = createFakeProvider('tencent', {
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          const map = new Map<string, QuoteSnapshot>();
+          for (const sym of symbols) {
+            const turn = sym === '600519.SH' ? stockCumBefore15 + 4.5e8 : 17e8;
+            map.set(
+              sym,
+              makeSnapshot({ symbol: sym, tradeDate: today, timestampMs: nowMs, turnover: turn, source: 'tencent' })
+            );
+          }
+          return map;
+        }),
+      });
 
-    expect(fetchMinuteSpy).toHaveBeenCalledWith('600000.SH', 'm5');
-    expect(fetchMinuteSpy).toHaveBeenCalledWith('600000.SH', 'm15');
-    expect(fetchMinuteSpy).toHaveBeenCalledWith('600000.SH', 'm30');
-    expect(triggered).toHaveLength(1);
-    expect(triggered[0].direction).toBe('PULLBACK');
-    expect(triggered[0].symbol).toBe('600000.SH');
-    expect(triggered[0].message).toContain('浦发银行当日回踩到位');
-    expect(triggered[0].message).toContain('回踩 MA55');
+      const scheduler = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primary,
+        secondarySnapshotProvider: createFakeProvider('sina'),
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primary,
+        secondaryIntradayProvider: createFakeProvider('eastmoney'),
+        alertConfig: { enabled: false },
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+        onAlertTriggered: (ev) => triggered.push(ev.symbol),
+      });
 
-    // 同一标的同一交易日只上报一次（即使再次 tick）
-    await scheduler.tickOnce();
-    expect(triggered).toHaveLength(1);
+      // 1. 全局告警关闭时，单股 alertEnabled=true 的 600519.SH 绝不触发
+      await scheduler.tickOnce();
+      expect(triggered).toEqual([]);
 
-    db.close();
+      // 2. 开启全局告警后，脏 JSON 中的 null/非法 slopeWindow 被清洗忽略，600519.SH 按合法默认阈值正常触发
+      scheduler.updateAlertConfig({ enabled: true });
+      await scheduler.tickOnce();
+      expect(triggered).toContain('600519.SH');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('recovers immediately from terminal snapshot provider failures (sina / hithink) and runtime Hithink key clear without 5-minute deadlock', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      const today = '2026-11-25';
+      const prev = '2026-11-24';
+      let nowMs = shanghaiToTimestampMs(today, 10, 15, 30);
+      db.upsertTradingDays([
+        { date: prev, isOpen: true },
+        { date: today, isOpen: true },
+      ]);
+      db.setSetting('calendar.lastSyncedDate', today);
+
+      for (const sym of ['000001.SH', '399106.SZ', '399001.SZ', '399006.SZ', '000680.SH']) {
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: prev, barCount: 240, baseTurnoverPerMin: 1e9 }).bars
+        );
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: today, barCount: 45, baseTurnoverPerMin: 1e9 }).bars
+        );
+        db.upsertAuctionSnapshot({
+          symbol: sym,
+          tradeDate: today,
+          openPrice: 3000,
+          auctionTurnover: 1e9,
+          capturedAt: nowMs - 3600_000,
+        });
+      }
+
+      const makeSnaps = (symbols: readonly string[], source: QuoteSnapshot['source']) => {
+        const map = new Map<string, QuoteSnapshot>();
+        for (const sym of symbols) {
+          map.set(sym, makeSnapshot({ symbol: sym, tradeDate: today, timestampMs: nowMs, turnover: 46e9, source }));
+        }
+        return map;
+      };
+
+      // A) 未配置同花顺 Key 时：腾讯失败切入末端新浪，随后腾讯恢复、新浪连续失败 3 次 → 立刻回切腾讯（无需等 5 分钟）
+      let txFail = true;
+      let sinaFail = false;
+      const primaryA = createFakeProvider('tencent', {
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          if (txFail) throw new ProviderRequestError({ provider: 'tencent', message: 'tx down', retryable: true });
+          return makeSnaps(symbols, 'tencent');
+        }),
+      });
+      const secondaryA = createFakeProvider('sina', {
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          if (sinaFail) throw new ProviderRequestError({ provider: 'sina', message: 'sina down', retryable: true });
+          return makeSnaps(symbols, 'sina');
+        }),
+      });
+
+      const schedA = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primaryA,
+        secondarySnapshotProvider: secondaryA,
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primaryA,
+        secondaryIntradayProvider: createFakeProvider('eastmoney'),
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+      });
+
+      // 腾讯连续失败 3 次切入新浪
+      await schedA.tickOnce();
+      await schedA.tickOnce();
+      const switchedToSina = await schedA.tickOnce();
+      expect(switchedToSina.status.activeSnapshotProvider).toBe('sina');
+
+      // 仅过 10 秒（远小于 5 分钟），腾讯已恢复但新浪连续失败 3 次 → 第 3 次立即回切腾讯并拉取成功
+      txFail = false;
+      sinaFail = true;
+      nowMs += 10_000;
+      await schedA.tickOnce();
+      await schedA.tickOnce();
+      const recoveredTx = await schedA.tickOnce();
+      expect(recoveredTx.status.activeSnapshotProvider).toBe('tencent');
+      expect(recoveredTx.status.consecutiveFailures).toBe(0);
+
+      // B) 配置同花顺 Key 切入同花顺后：1) 遇 4001 限流立即回切腾讯；2) 运行时清除 Key 调用 handleHithinkKeyCleared 立即切回腾讯
+      let hasKey = true;
+      let hithinkRateLimited = false;
+      let txFailB = true;
+      let sinaFailB = true;
+      const primaryB = createFakeProvider('tencent', {
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          if (txFailB) throw new ProviderRequestError({ provider: 'tencent', message: 'tx down', rateLimited: true });
+          return makeSnaps(symbols, 'tencent');
+        }),
+      });
+      const secondaryB = createFakeProvider('sina', {
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          if (sinaFailB) throw new ProviderRequestError({ provider: 'sina', message: 'sina down', rateLimited: true });
+          return makeSnaps(symbols, 'sina');
+        }),
+      });
+      const hithinkB = new HithinkProvider({
+        secretStore: { getApiKey: () => (hasKey ? 'live-key' : null) },
+        sleepImpl: async () => {},
+      });
+      vi.spyOn(hithinkB, 'fetchBatchSnapshots').mockImplementation(async (symbols) => {
+        if (!hasKey) {
+          throw new ProviderRequestError({ provider: 'hithink', message: 'no key', retryable: false });
+        }
+        if (hithinkRateLimited) {
+          throw new ProviderRequestError({
+            provider: 'hithink',
+            message: '4001',
+            apiCode: 4001,
+            rateLimited: true,
+          });
+        }
+        return makeSnaps(symbols, 'hithink');
+      });
+
+      const schedB = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primaryB,
+        secondarySnapshotProvider: secondaryB,
+        hithinkProvider: hithinkB,
+        primaryIntradayProvider: primaryB,
+        secondaryIntradayProvider: createFakeProvider('eastmoney'),
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+      });
+
+      // 腾讯 429 → 切新浪（当次补拉也 429）→ 切同花顺，下一轮同花顺拉取成功
+      await schedB.tickOnce();
+      const onHithink = await schedB.tickOnce();
+      expect(onHithink.status.activeSnapshotProvider).toBe('hithink');
+      expect(onHithink.status.pollingIntervalSec).toBe(15);
+
+      // 场景 B1：运行时清除同花顺 Key → 立即切回腾讯并恢复 3s 间隔
+      txFailB = false;
+      hasKey = false;
+      const afterClear = await schedB.handleHithinkKeyCleared();
+      expect(afterClear?.status.activeSnapshotProvider).toBe('tencent');
+      expect(afterClear?.status.pollingIntervalSec).toBe(3);
+
+      // 场景 B2：再次切入同花顺后遇 code=4001 限流 → 立即回切腾讯并恢复
+      hasKey = true;
+      txFailB = true;
+      await schedB.tickOnce();
+      const onHithinkAgain = await schedB.tickOnce();
+      expect(onHithinkAgain.status.activeSnapshotProvider).toBe('hithink');
+
+      txFailB = false;
+      hithinkRateLimited = true;
+      const after4001 = await schedB.tickOnce();
+      expect(after4001.status.activeSnapshotProvider).toBe('tencent');
+      expect(after4001.status.consecutiveFailures).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('persists null barTurnover on mid-day startup without previous minute instead of writing half-day cumulative turnover', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      const today = '2026-11-25';
+      const prev = '2026-11-24';
+      let nowMs = shanghaiToTimestampMs(today, 10, 35, 30); // minuteIndex = 65
+      let currentTurnover = 500e9;
+
+      db.upsertTradingDays([
+        { date: prev, isOpen: true },
+        { date: today, isOpen: true },
+      ]);
+      db.setSetting('calendar.lastSyncedDate', today);
+      // 仅预置昨日完整基线，今日完全空白且分时补齐失败（模拟 10:35 中途启动且补齐暂未成功）
+      for (const sym of ['000001.SH', '399106.SZ', '399001.SZ', '399006.SZ', '000680.SH']) {
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: prev, barCount: 240, baseTurnoverPerMin: 2e9 }).bars
+        );
+      }
+
+      const primary = createFakeProvider('tencent', {
+        fetchIntradayMinutes: vi.fn(async () => {
+          throw new Error('intraday backfill temporarily unavailable');
+        }),
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          const map = new Map<string, QuoteSnapshot>();
+          for (const sym of symbols) {
+            map.set(
+              sym,
+              makeSnapshot({ symbol: sym, tradeDate: today, timestampMs: nowMs, turnover: currentTurnover, source: 'tencent' })
+            );
+          }
+          return map;
+        }),
+      });
+      const eastmoney = createFakeProvider('eastmoney', {
+        fetchIntradayMinutes: vi.fn(async () => {
+          throw new Error('eastmoney intraday unavailable');
+        }),
+      });
+
+      const scheduler = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primary,
+        secondarySnapshotProvider: createFakeProvider('sina'),
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primary,
+        secondaryIntradayProvider: eastmoney,
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+      });
+
+      // 10:35:30 (minuteIndex=65) 收到首条快照 5000 亿
+      await scheduler.tickOnce();
+      // 10:36:30 (minuteIndex=66) 推进使 minuteIndex=65 闭合落盘
+      nowMs = shanghaiToTimestampMs(today, 10, 36, 30);
+      currentTurnover = 504e9;
+      await scheduler.tickOnce();
+      // 10:37:30 (minuteIndex=67) 推进使 minuteIndex=66 闭合落盘
+      nowMs = shanghaiToTimestampMs(today, 10, 37, 30);
+      currentTurnover = 509e9;
+      await scheduler.tickOnce();
+
+      const shBars = db.getIntradayBars('000001.SH', today);
+      const bar65 = shBars.find((b) => b.minuteIndex === 65);
+      const bar66 = shBars.find((b) => b.minuteIndex === 66);
+      // 缺前序分钟 64：minuteIndex=65 绝不得将 5000 亿累计额写入 barTurnover，必须为 null
+      expect(bar65?.cumTurnover).toBe(500e9);
+      expect(bar65?.barTurnover).toBeNull();
+      // 65 -> 66 紧邻连续：准确落盘 40 亿单分钟增量
+      expect(bar66?.cumTurnover).toBe(504e9);
+      expect(bar66?.barTurnover).toBe(4e9);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('switches baselineMode to avg_5d in live/replay without extra network calls, avoids false degradation on missing yesterday, and filters 399006.SZ by source group', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      const dates = ['2026-11-20', '2026-11-23', '2026-11-24', '2026-11-25'];
+      db.upsertTradingDays(dates.map((date) => ({ date, isOpen: true })));
+      db.setSetting('calendar.lastSyncedDate', '2026-11-25');
+
+      const allSymbols = ['000001.SH', '399106.SZ', '399001.SZ', '399006.SZ', '000680.SH'];
+      for (const sym of allSymbols) {
+        // 2 个更早的完整 tencent 历史日
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: '2026-11-20', barCount: 240, baseTurnoverPerMin: 1e9, source: 'tencent' }).bars
+        );
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: '2026-11-23', barCount: 240, baseTurnoverPerMin: 1e9, source: 'tencent' }).bars
+        );
+        // 昨日 2026-11-24：
+        // - 000001.SH / 399106.SZ 残缺仅 100 分钟（验证 avg_5d 不误降级）
+        // - 399006.SZ 为 eastmoney 异源完整日（验证 avg_5d 按 tx_sina 同源过滤且不误报 CROSS_SOURCE_SCOPE_MISMATCH）
+        if (sym === '399006.SZ') {
+          db.upsertIntradayBars(
+            makeIntradayDay({ symbol: sym, tradeDate: '2026-11-24', barCount: 240, baseTurnoverPerMin: 2e9, source: 'eastmoney' }).bars
+          );
+        } else if (sym === '000001.SH' || sym === '399106.SZ') {
+          db.upsertIntradayBars(
+            makeIntradayDay({ symbol: sym, tradeDate: '2026-11-24', barCount: 100, baseTurnoverPerMin: 2e9, source: 'tencent' }).bars
+          );
+        } else {
+          db.upsertIntradayBars(
+            makeIntradayDay({ symbol: sym, tradeDate: '2026-11-24', barCount: 240, baseTurnoverPerMin: 2e9, source: 'tencent' }).bars
+          );
+        }
+        // 今日 2026-11-25 完整 240 分钟（每分钟 1.3e9 → 相对近 2 日均值 1.0e9 为 +30% 放量；相对昨日 2.0e9 为 -35% 缩量）
+        db.upsertIntradayBars(
+          makeIntradayDay({ symbol: sym, tradeDate: '2026-11-25', barCount: 240, baseTurnoverPerMin: 1.3e9, source: 'tencent' }).bars
+        );
+      }
+      db.setSetting('post_close.reconciled', { tradeDate: '2026-11-25', symbols: allSymbols });
+
+      const nowMs = shanghaiToTimestampMs('2026-11-25', 16, 30, 0);
+      const intradaySpy = vi.fn(async () => []);
+      const primary = createFakeProvider('tencent', { fetchIntradayMinutes: intradaySpy });
+      const eastmoney = createFakeProvider('eastmoney', { fetchIntradayMinutes: intradaySpy });
+
+      const scheduler = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primary,
+        secondarySnapshotProvider: createFakeProvider('sina'),
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primary,
+        secondaryIntradayProvider: eastmoney,
+        baselineMode: 'prev_day',
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+      });
+
+      const prevState = await scheduler.tickOnce();
+      expect(prevState.status.baselineMode).toBe('prev_day');
+      expect(prevState.marketTotal.degraded).toBe(true);
+      expect(prevState.marketTotal.degradedReason).toBe('PREV_SERIES_INCOMPLETE');
+      const cybPrev = prevState.indices.find((i) => i.symbol === '399006.SZ');
+      expect(cybPrev?.degradedReason).toBe('CROSS_SOURCE_SCOPE_MISMATCH');
+
+      // 切换为 avg_5d 并立即刷新（无需新增分时请求）
+      intradaySpy.mockClear();
+      scheduler.updateBaselineMode('avg_5d');
+      const avgState = await scheduler.refreshNow();
+
+      expect(intradaySpy).not.toHaveBeenCalled();
+      expect(avgState.status.baselineMode).toBe('avg_5d');
+      expect(avgState.marketTotal.degraded).toBe(false);
+      expect(avgState.marketTotal.baselineMeta?.effectiveMode).toBe('avg_5d');
+      expect(avgState.marketTotal.baselineMeta?.sampleDays).toBe(2);
+      expect(avgState.marketTotal.metrics?.volumeState).toBe('EXPANDING');
+      expect(avgState.marketTotal.metrics?.cumRatioPct).toBeCloseTo(30, 4);
+      // prevSeries 仍保留昨日 100 根真实序列
+      expect(avgState.marketTotal.prevSeries).toHaveLength(100);
+
+      // 399006.SZ 仅使用 2 个 tx_sina 历史日均值，不误报 CROSS_SOURCE_SCOPE_MISMATCH，且 prevSeries 不被覆写
+      const cybAvg = avgState.indices.find((i) => i.symbol === '399006.SZ');
+      expect(cybAvg?.degraded).toBe(false);
+      expect(cybAvg?.baselineMeta?.effectiveMode).toBe('avg_5d');
+      expect(cybAvg?.baselineMeta?.sampleDays).toBe(2);
+      expect(cybAvg?.metrics?.cumRatioPct).toBeCloseTo(30, 4);
+      expect(cybAvg?.prevSeries[0]?.source).toBe('eastmoney');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('triggers threshold alerts even under calendarDegraded/missing prev baseline, skips disabled optional indices, and hydrates across restart', async () => {
+    const db = new AppDatabase(':memory:');
+    try {
+      // 无同花顺 API Key 且无昨日分时基线：calendarDegraded=true 且 status.degraded=true
+      db.upsertWatchlistItem({
+        symbol: '588170.SH',
+        name: '科创半导体ETF',
+        sortOrder: 0,
+        alertEnabled: true,
+        customThresholdsJson: JSON.stringify({
+          priceAbove: 3.856,
+          changePctAbove: 3.0,
+        }),
+      });
+
+      let nowMs = shanghaiToTimestampMs('2026-11-25', 10, 15, 0);
+      let shTurnover = 4800e8;
+      let szTurnover = 5000e8; // 合计 9800 亿
+      let shPrice = 3350;
+      let etfPrice = 3.82;
+      let etfChangePct = 1.5;
+
+      const primary = createFakeProvider('tencent', {
+        fetchIntradayMinutes: vi.fn(async (symbol) => [
+          makeIntradayDay({ symbol, tradeDate: '2026-11-25', barCount: 45, baseTurnoverPerMin: 2e9 }),
+        ]),
+        fetchBatchSnapshots: vi.fn(async (symbols) => {
+          const m = new Map<string, QuoteSnapshot>();
+          for (const s of symbols) {
+            if (s === '000001.SH') {
+              m.set(
+                s,
+                makeSnapshot({
+                  symbol: s,
+                  tradeDate: '2026-11-25',
+                  timestampMs: nowMs,
+                  price: shPrice,
+                  prevClose: 3340,
+                  changePct: ((shPrice - 3340) / 3340) * 100,
+                  turnover: shTurnover,
+                })
+              );
+            } else if (s === '399106.SZ') {
+              m.set(
+                s,
+                makeSnapshot({
+                  symbol: s,
+                  tradeDate: '2026-11-25',
+                  timestampMs: nowMs,
+                  turnover: szTurnover,
+                })
+              );
+            } else if (s === '588170.SH') {
+              m.set(
+                s,
+                makeSnapshot({
+                  symbol: s,
+                  name: '科创半导体ETF',
+                  tradeDate: '2026-11-25',
+                  timestampMs: nowMs,
+                  price: etfPrice,
+                  prevClose: 3.7635,
+                  changePct: etfChangePct,
+                  turnover: 12e8,
+                })
+              );
+            } else {
+              m.set(
+                s,
+                makeSnapshot({
+                  symbol: s,
+                  tradeDate: '2026-11-25',
+                  timestampMs: nowMs,
+                  price: 4100,
+                  prevClose: 4000,
+                  changePct: 2.5,
+                  turnover: 100e8,
+                })
+              );
+            }
+          }
+          return m;
+        }),
+      });
+
+      const triggered: AlertEventInput[] = [];
+      const scheduler = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primary,
+        secondarySnapshotProvider: createFakeProvider('sina'),
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primary,
+        secondaryIntradayProvider: createFakeProvider('eastmoney'),
+        enabledOptionalIndices: [], // 000300.SH 未开启展示，不应参与判定
+        marketThresholds: {
+          turnoverMilestonesYi: [10000],
+          predictedAboveYi: null,
+          predictedBelowYi: null,
+        },
+        indexThresholds: {
+          '000001.SH': { enabled: true, priceAbove: 3400 },
+          '000300.SH': { enabled: true, priceAbove: 4050 }, // 未开启展示且未采集，禁止触发
+        },
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+        onAlertTriggered: (ev) => {
+          triggered.push(ev);
+          db.insertAlertEvent(ev);
+        },
+      });
+
+      // 第 1 帧（ARMED）：calendarDegraded=true 且缺昨日基线
+      const st1 = await scheduler.tickOnce();
+      expect(st1.status.calendarDegraded).toBe(true);
+      expect(st1.status.degraded).toBe(true);
+      expect(triggered).toHaveLength(0);
+
+      // 第 2 帧：两市过 10050 亿、上证上破 3405、ETF 上破 3.860 & 涨幅 +3.2%
+      nowMs = shanghaiToTimestampMs('2026-11-25', 10, 15, 3);
+      shTurnover = 5050e8;
+      szTurnover = 5000e8;
+      shPrice = 3405;
+      etfPrice = 3.86;
+      etfChangePct = 3.2;
+      await scheduler.tickOnce();
+
+      expect(triggered.map((e) => e.ruleKey)).toEqual([
+        'MARKET_TOTAL:MARKET_MILESTONE:10000',
+        '000001.SH:PRICE_ABOVE:3400',
+        '588170.SH:PRICE_ABOVE:3.856',
+        '588170.SH:CHANGE_PCT_ABOVE:3',
+      ]);
+      // 确认未开启展示的可选指数 000300.SH 未触发
+      expect(triggered.some((e) => e.symbol === '000300.SH')).toBe(false);
+
+      // 模拟盘中重启：新建 PollingScheduler 复用同一 DB，先回落再上穿，水合应彻底阻止二次触发
+      const triggeredAfterRestart: AlertEventInput[] = [];
+      const restarted = new PollingScheduler({
+        database: db,
+        primarySnapshotProvider: primary,
+        secondarySnapshotProvider: createFakeProvider('sina'),
+        hithinkProvider: createFakeHithink({ configured: false }),
+        primaryIntradayProvider: primary,
+        secondaryIntradayProvider: createFakeProvider('eastmoney'),
+        enabledOptionalIndices: [],
+        marketThresholds: {
+          turnoverMilestonesYi: [10000],
+          predictedAboveYi: null,
+          predictedBelowYi: null,
+        },
+        indexThresholds: {
+          '000001.SH': { enabled: true, priceAbove: 3400 },
+        },
+        nowFn: () => nowMs,
+        sleepFn: async () => {},
+        backfillDelayMs: 0,
+        onAlertTriggered: (ev) => triggeredAfterRestart.push(ev),
+      });
+
+      nowMs = shanghaiToTimestampMs('2026-11-25', 10, 16, 0);
+      shPrice = 3390;
+      etfPrice = 3.83;
+      etfChangePct = 2.0;
+      await restarted.tickOnce();
+
+      nowMs = shanghaiToTimestampMs('2026-11-25', 10, 16, 3);
+      shPrice = 3410;
+      etfPrice = 3.87;
+      etfChangePct = 3.5;
+      await restarted.tickOnce();
+
+      expect(triggeredAfterRestart).toHaveLength(0);
+    } finally {
+      db.close();
+    }
   });
 });

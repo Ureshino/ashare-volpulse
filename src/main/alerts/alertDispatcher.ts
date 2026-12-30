@@ -1,6 +1,11 @@
 import { Notification } from 'electron';
+import { extractAlertBaselineTag } from '../../core/baselineEngine';
+import {
+  getThresholdCategoryLabel,
+  getThresholdRuleActionLabel,
+  isThresholdAlertEventType,
+} from '../../core/thresholdAlertEngine';
 import { getShanghaiParts, timestampToMinuteIndex } from '../../core/tradingClock';
-import { getAlertDirectionLabel } from '../../shared/alertDirection';
 import {
   MARKET_TOTAL_SYMBOL,
   MONITORED_INDEX_NAMES,
@@ -21,14 +26,21 @@ export interface NativeNotificationRequest {
   symbol?: string;
 }
 
+const DEFAULT_NOTIFICATION_RETENTION_MS = 10 * 60_000;
+const MAX_ACTIVE_NOTIFICATIONS = 50;
+
 export interface AlertDispatcherOptions {
   database: Pick<AppDatabase, 'insertAlertEvent'>;
   isMuted: () => boolean;
   broadcastAlert: (payload: AlertDispatchPayload) => void;
   onNotificationClick?: (symbol: string) => void;
   sendNativeNotification?: (req: NativeNotificationRequest) => void;
+  /** 实盘告警派发完成后的异步扩展回调（用于驱动插件 onAlert） */
+  onDispatched?: (payload: AlertDispatchPayload) => void;
   allowSimulation: boolean;
   nowFn?: () => number;
+  /** 原生通知实例强引用兜底释放时长（毫秒，默认 10 分钟，防止长期未关闭导致泄漏） */
+  notificationRetentionMs?: number;
 }
 
 function formatSignedPct(value: number, digits = 2): string {
@@ -44,28 +56,37 @@ export function buildAlertNotification(
   event: AlertEventInput,
   isSimulated: boolean
 ): Omit<NativeNotificationRequest, 'silent'> {
-  if (event.eventType === 'FUSION_BUY' || event.eventType === 'FUSION_SELL') {
-    const meta = event.fusionMeta;
+  const simSuffix = isSimulated ? '（测试演练，非实盘信号）' : '';
+
+  if (event.eventType === 'PLUGIN_SIGNAL') {
+    const pluginName = event.pluginMeta?.pluginName?.trim() || '插件扩展';
+    const tag = event.pluginMeta?.tag?.trim() || pluginName;
+    const prefix = isSimulated ? '【模拟测试】' : '🧩 ';
+    const auctionTag = event.minuteIndex === -1 ? ' [09:25]' : '';
+    const title = `${prefix}${tag} · ${event.name}${auctionTag}`;
     return {
-      title: `${event.eventType === 'FUSION_BUY' ? '📈 Fusion 买入候选' : '📉 Fusion 卖出候选'} · ${event.name}`,
-      body: meta?.ruleSummary ?? event.message,
+      title,
+      body: `[${pluginName}] ${event.message}${simSuffix}`,
       symbol: event.symbol,
     };
   }
-  const dirLabel = getAlertDirectionLabel(event.direction);
-  const prefix = isSimulated
-    ? '【模拟测试】'
-    : event.direction === 'SURGE'
-      ? '⚡ '
-      : event.direction === 'SHRINK'
-        ? '📉 '
-        : '🔁 ';
-  const title = `${prefix}${dirLabel} · ${event.name}`;
 
-  const simSuffix = isSimulated ? '（测试演练，非实盘信号）' : '';
-
-  // 回踩到位不含斜率/量比语义，正文直接使用判定得到的形态描述
-  if (event.direction === 'PULLBACK') {
+  if (isThresholdAlertEventType(event.eventType)) {
+    const ruleType = event.eventType;
+    const categoryLabel = getThresholdCategoryLabel(ruleType);
+    const actionLabel = getThresholdRuleActionLabel(ruleType);
+    const icon =
+      ruleType === 'MARKET_MILESTONE'
+        ? '🎯 '
+        : ruleType === 'MARKET_PREDICT_ABOVE' || ruleType === 'MARKET_PREDICT_BELOW'
+          ? '🔮 '
+          : ruleType === 'PRICE_ABOVE' || ruleType === 'CHANGE_PCT_ABOVE'
+            ? '📈 '
+            : '📉 ';
+    const prefix = isSimulated ? '【模拟测试】' : icon;
+    const titleLabel =
+      ruleType === 'MARKET_MILESTONE' ? `${categoryLabel}提醒` : `${categoryLabel} · ${actionLabel}`;
+    const title = `${prefix}${titleLabel} · ${event.name}`;
     return {
       title,
       body: `${event.message}${simSuffix}`,
@@ -73,14 +94,34 @@ export function buildAlertNotification(
     };
   }
 
-  const slopeText = `${formatSignedPct(event.slope, 2)}/分`;
-  const multipleText = `${event.windowMultiple.toFixed(2)}x`;
-  const ratioText = formatSignedPct(event.cumRatio * 100, 1);
+  const dirLabel = event.direction === 'SURGE' ? '快速放量' : '快速缩量';
+  const prefix = isSimulated ? '【模拟测试】' : event.direction === 'SURGE' ? '⚡ ' : '📉 ';
+  const baselineTag = extractAlertBaselineTag(event.message);
+  const baselineSuffix = baselineTag ? `（${baselineTag}）` : '';
+  const title = `${prefix}${dirLabel} · ${event.name}${baselineSuffix}`;
 
-  const body = `斜率 ${slopeText} · 区间倍数 ${multipleText} · 同比 ${ratioText}${simSuffix}`;
+  if (
+    typeof event.slope === 'number' &&
+    Number.isFinite(event.slope) &&
+    typeof event.windowMultiple === 'number' &&
+    Number.isFinite(event.windowMultiple) &&
+    typeof event.cumRatio === 'number' &&
+    Number.isFinite(event.cumRatio)
+  ) {
+    const slopeText = `${formatSignedPct(event.slope, 2)}/分`;
+    const multipleText = `${event.windowMultiple.toFixed(2)}x`;
+    const ratioText = formatSignedPct(event.cumRatio * 100, 1);
+    const body = `斜率 ${slopeText} · 区间倍数 ${multipleText} · 同比 ${ratioText}${simSuffix}`;
+    return {
+      title,
+      body,
+      symbol: event.symbol,
+    };
+  }
+
   return {
     title,
-    body,
+    body: `${event.message}${simSuffix}`,
     symbol: event.symbol,
   };
 }
@@ -97,25 +138,32 @@ export class AlertDispatcher {
   private readonly broadcastAlert: (payload: AlertDispatchPayload) => void;
   private readonly onNotificationClick?: (symbol: string) => void;
   private readonly sendNativeNotification: (req: NativeNotificationRequest) => void;
+  private readonly onDispatched?: (payload: AlertDispatchPayload) => void;
   private readonly allowSimulation: boolean;
   private readonly nowFn: () => number;
+  private readonly notificationRetentionMs: number;
+  private readonly activeNotifications = new Set<Notification>();
+  private readonly notificationCleanupTimers = new Map<
+    Notification,
+    ReturnType<typeof setTimeout>
+  >();
 
   constructor(options: AlertDispatcherOptions) {
     this.database = options.database;
     this.isMuted = options.isMuted;
     this.broadcastAlert = options.broadcastAlert;
     this.onNotificationClick = options.onNotificationClick;
+    this.onDispatched = options.onDispatched;
     this.allowSimulation = options.allowSimulation;
     this.nowFn = options.nowFn ?? Date.now;
+    this.notificationRetentionMs =
+      typeof options.notificationRetentionMs === 'number' &&
+      Number.isFinite(options.notificationRetentionMs) &&
+      options.notificationRetentionMs > 0
+        ? Math.round(options.notificationRetentionMs)
+        : DEFAULT_NOTIFICATION_RETENTION_MS;
     this.sendNativeNotification =
       options.sendNativeNotification ?? ((req) => this.sendElectronNotification(req));
-  }
-
-  /** 研究策略提示，仅发送系统通知，不写入实盘告警历史。 */
-  notifyResearch(title: string, body: string, symbol?: string): void {
-    try { this.sendNativeNotification({ title: `📊 ${title}`, body, symbol, silent: true }); } catch (err: unknown) {
-      console.error('[alerts] Failed to display research notification:', err instanceof Error ? err.message : String(err));
-    }
   }
 
   dispatch(event: AlertEventInput, options?: { isSimulated?: boolean }): AlertDispatchPayload {
@@ -160,6 +208,15 @@ export class AlertDispatcher {
     // 4. 经 IPC 通知 HUD 呼吸高亮、提示音与详情事件流
     this.broadcastAlert(payload);
 
+    // 5. 异步通知实盘订阅告警的插件（onAlert），绝不阻塞告警派发主链路
+    if (this.onDispatched && !payload.isReplay) {
+      try {
+        this.onDispatched(payload);
+      } catch {
+        // 忽略插件外发钩子通知触发异常
+      }
+    }
+
     return payload;
   }
 
@@ -187,24 +244,24 @@ export class AlertDispatcher {
         : MONITORED_INDEX_NAMES[symbol] ?? symbol);
 
     const isSurge = direction === 'SURGE';
-    const isPullback = direction === 'PULLBACK';
-    const slope = isPullback ? 0 : isSurge ? 4.85 : -4.68;
-    const windowMultiple = isPullback ? 1 : isSurge ? 1.72 : 0.54;
-    const cumRatio = isPullback ? 0 : isSurge ? 0.146 : -0.118;
-    const dirLabel = getAlertDirectionLabel(direction);
+    const slope = isSurge ? 4.85 : -4.68;
+    const windowMultiple = isSurge ? 1.72 : 0.54;
+    const cumRatio = isSurge ? 0.146 : -0.118;
+    const dirLabel = isSurge ? '快速放量' : '快速缩量';
 
     const event: AlertEventInput = {
       symbol,
       name,
       tradeDate: shanghai.dateStr,
       minuteIndex,
+      eventType: 'VOLUME_SLOPE',
       direction,
       slope,
       windowMultiple,
       cumRatio,
-      message: isPullback
-        ? `${SIMULATED_ALERT_PREFIX} ${name} 触发${dirLabel}演练（15 分钟回踩 MA55 后止跌）`
-        : `${SIMULATED_ALERT_PREFIX} ${name} 触发${dirLabel}演练（斜率 ${formatSignedPct(slope, 2)}/分，区间 ${windowMultiple.toFixed(2)}x）`,
+      ruleKey: null,
+      thresholdMeta: null,
+      message: `${SIMULATED_ALERT_PREFIX} ${name} 触发${dirLabel}演练（斜率 ${formatSignedPct(slope, 2)}/分，区间 ${windowMultiple.toFixed(2)}x）`,
       createdAt: nowMs,
     };
 
@@ -224,6 +281,29 @@ export class AlertDispatcher {
     }
   }
 
+  /** 释放当前持有的全部原生通知强引用与兜底定时器 */
+  dispose(): void {
+    for (const timer of this.notificationCleanupTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.notificationCleanupTimers.clear();
+    this.activeNotifications.clear();
+  }
+
+  /** 当前保持强引用的原生通知实例数（供测试与诊断） */
+  getActiveNotificationCount(): number {
+    return this.activeNotifications.size;
+  }
+
+  private releaseNotification(notification: Notification): void {
+    const timer = this.notificationCleanupTimers.get(notification);
+    if (timer) {
+      clearTimeout(timer);
+      this.notificationCleanupTimers.delete(notification);
+    }
+    this.activeNotifications.delete(notification);
+  }
+
   private sendElectronNotification(req: NativeNotificationRequest): void {
     if (!Notification.isSupported()) return;
     const n = new Notification({
@@ -231,12 +311,41 @@ export class AlertDispatcher {
       body: req.body,
       silent: req.silent,
     });
-    if (req.symbol && this.onNotificationClick) {
-      const symbol = req.symbol;
-      n.on('click', () => {
-        this.onNotificationClick?.(symbol);
-      });
+
+    // 限制并发强引用上限，避免极端高频且系统不派发 close 时无界增长
+    if (this.activeNotifications.size >= MAX_ACTIVE_NOTIFICATIONS) {
+      const oldest = this.activeNotifications.values().next().value;
+      if (oldest) {
+        this.releaseNotification(oldest);
+      }
     }
-    n.show();
+
+    this.activeNotifications.add(n);
+    const release = (): void => {
+      this.releaseNotification(n);
+    };
+    const cleanupTimer = setTimeout(release, this.notificationRetentionMs);
+    cleanupTimer.unref?.();
+    this.notificationCleanupTimers.set(n, cleanupTimer);
+
+    const symbol = req.symbol;
+    n.on('click', () => {
+      try {
+        if (symbol && this.onNotificationClick) {
+          this.onNotificationClick(symbol);
+        }
+      } finally {
+        release();
+      }
+    });
+    n.on('close', release);
+    n.on('failed', release);
+
+    try {
+      n.show();
+    } catch (err) {
+      release();
+      throw err;
+    }
   }
 }

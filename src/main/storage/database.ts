@@ -1,18 +1,27 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_RETENTION_TRADING_DAYS } from '../../shared/constants';
+import {
+  DEFAULT_RETENTION_TRADING_DAYS,
+  PLUGIN_RULE_KEY_PREFIX,
+} from '../../shared/constants';
+import type {
+  InstalledPluginRecord,
+  PluginAlertMeta,
+  PluginModuleFormat,
+} from '../../shared/pluginTypes';
 import type {
   AlertDirection,
   AlertEventInput,
   AlertEventRow,
+  AlertEventType,
   AuctionSnapshotRow,
   DatabaseRetentionStats,
   IntradayBarRow,
   PruneResult,
+  ThresholdAlertMeta,
   TradingDayRow,
   WatchlistItemRow,
-  FusionPositionRow,
 } from '../../shared/types';
 
 /**
@@ -58,7 +67,7 @@ export class AppDatabase {
         price REAL NOT NULL,
         cum_volume REAL NOT NULL,
         cum_turnover REAL NOT NULL,
-        bar_turnover REAL NOT NULL,
+        bar_turnover REAL,
         source TEXT NOT NULL,
         PRIMARY KEY (symbol, trade_date, minute_index)
       );
@@ -92,15 +101,17 @@ export class AppDatabase {
         name TEXT NOT NULL,
         trade_date TEXT NOT NULL,
         minute_index INTEGER NOT NULL,
-        direction TEXT NOT NULL,
-        slope REAL NOT NULL,
-        window_multiple REAL NOT NULL,
-        cum_ratio REAL NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'VOLUME_SLOPE',
+        direction TEXT,
+        slope REAL,
+        window_multiple REAL,
+        cum_ratio REAL,
+        rule_key TEXT,
+        threshold_meta_json TEXT,
+        plugin_meta_json TEXT,
         message TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         is_read INTEGER NOT NULL DEFAULT 0
-        ,event_type TEXT
-        ,fusion_meta_json TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_alert_events_trade_date
@@ -111,33 +122,174 @@ export class AppDatabase {
         value_json TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS fusion_positions (
-        symbol TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL,
-        entry_date TEXT, entry_minute_index INTEGER, entry_price REAL, entry_day_max_price REAL,
-        hold_trading_days INTEGER NOT NULL DEFAULT 0, last_eval_date TEXT, last_eval_minute_index INTEGER,
-        ref_high REAL, seen_pullback INTEGER NOT NULL DEFAULT 0, trough_since_high REAL, in_surge INTEGER NOT NULL DEFAULT 0,
-        surge_start_minute_index INTEGER, surge_max_price REAL, surge_vol_sum REAL NOT NULL DEFAULT 0, surge_vol_count INTEGER NOT NULL DEFAULT 0,
-        seen_above_vwap INTEGER NOT NULL DEFAULT 0, below_vwap_count INTEGER NOT NULL DEFAULT 0, pending_exit_reason TEXT,
-        entries_today_date TEXT, entries_today_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'AUTO'
-      );
-      CREATE TABLE IF NOT EXISTS fusion_trades (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, name TEXT NOT NULL, action TEXT NOT NULL,
-        trade_date TEXT NOT NULL, minute_index INTEGER, price REAL NOT NULL, quantity REAL NOT NULL,
-        fee REAL NOT NULL DEFAULT 0, pnl REAL, reason TEXT NOT NULL, created_at INTEGER NOT NULL
+      CREATE TABLE IF NOT EXISTS installed_plugins (
+        id TEXT PRIMARY KEY,
+        file_name TEXT NOT NULL,
+        module_format TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        replay_enabled INTEGER NOT NULL DEFAULT 1,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        manifest_json TEXT,
+        sha256 TEXT NOT NULL,
+        installed_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
       );
     `);
 
-    // 兼容旧版数据库平滑迁移：为已有 alert_events 表补充 is_read 列（默认未读 0）
-    const alertColumns = this.db.prepare('PRAGMA table_info(alert_events)').all() as Array<{
+    const pluginColumns = this.db.prepare('PRAGMA table_info(installed_plugins)').all() as Array<{
       name: string;
     }>;
-    if (!alertColumns.some((col) => col.name === 'is_read')) {
-      this.db.exec('ALTER TABLE alert_events ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0;');
+    if (!pluginColumns.some((col) => col.name === 'manifest_json')) {
+      this.db.exec('ALTER TABLE installed_plugins ADD COLUMN manifest_json TEXT');
     }
-    if (!alertColumns.some((col) => col.name === 'event_type')) this.db.exec('ALTER TABLE alert_events ADD COLUMN event_type TEXT;');
-    if (!alertColumns.some((col) => col.name === 'fusion_meta_json')) this.db.exec('ALTER TABLE alert_events ADD COLUMN fusion_meta_json TEXT;');
-    const fusionCols = this.db.prepare('PRAGMA table_info(fusion_positions)').all() as Array<{ name: string }>;
-    if (!fusionCols.some((col) => col.name === 'source')) this.db.exec("ALTER TABLE fusion_positions ADD COLUMN source TEXT NOT NULL DEFAULT 'AUTO';");
+
+    // 兼容旧版数据库平滑幂等迁移：
+    // 放宽 alert_events.direction / slope / window_multiple / cum_ratio 为可空，
+    // 补充 event_type（历史记录回填 VOLUME_SLOPE）、rule_key、threshold_meta_json 与 is_read，
+    // 事务内重建表并严格保留原 id 与全部历史记录。
+    const alertColumns = this.db.prepare('PRAGMA table_info(alert_events)').all() as Array<{
+      name: string;
+      notnull: number;
+    }>;
+    const alertColMap = new Map(alertColumns.map((col) => [col.name, col]));
+    const needsAlertMigration =
+      !alertColMap.has('is_read') ||
+      !alertColMap.has('event_type') ||
+      !alertColMap.has('rule_key') ||
+      !alertColMap.has('threshold_meta_json') ||
+      alertColMap.get('direction')?.notnull === 1 ||
+      alertColMap.get('slope')?.notnull === 1 ||
+      alertColMap.get('window_multiple')?.notnull === 1 ||
+      alertColMap.get('cum_ratio')?.notnull === 1;
+
+    if (needsAlertMigration) {
+      const selectEventType = alertColMap.has('event_type')
+        ? "COALESCE(event_type, 'VOLUME_SLOPE')"
+        : "'VOLUME_SLOPE'";
+      const selectRuleKey = alertColMap.has('rule_key') ? 'rule_key' : 'NULL';
+      const selectThresholdMeta = alertColMap.has('threshold_meta_json')
+        ? 'threshold_meta_json'
+        : 'NULL';
+      const selectPluginMeta = alertColMap.has('plugin_meta_json')
+        ? 'plugin_meta_json'
+        : 'NULL';
+      const selectIsRead = alertColMap.has('is_read') ? 'COALESCE(is_read, 0)' : '0';
+
+      this.runInTransaction(() => {
+        // 保留原 sqlite_sequence 高水位，防止尾部记录曾被 30 日清理/删除或空表迁移后复用历史 ID
+        let prevSeq = 0;
+        const hasSeqTable = Boolean(
+          this.db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'")
+            .get()
+        );
+        if (hasSeqTable) {
+          const seqRow = this.db
+            .prepare("SELECT seq FROM sqlite_sequence WHERE name = 'alert_events'")
+            .get() as { seq: number } | undefined;
+          if (seqRow && Number.isFinite(seqRow.seq) && seqRow.seq > 0) {
+            prevSeq = Math.floor(seqRow.seq);
+          }
+        }
+
+        this.db.exec(`
+          CREATE TABLE alert_events_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            name TEXT NOT NULL,
+            trade_date TEXT NOT NULL,
+            minute_index INTEGER NOT NULL,
+            event_type TEXT NOT NULL DEFAULT 'VOLUME_SLOPE',
+            direction TEXT,
+            slope REAL,
+            window_multiple REAL,
+            cum_ratio REAL,
+            rule_key TEXT,
+            threshold_meta_json TEXT,
+            plugin_meta_json TEXT,
+            message TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            is_read INTEGER NOT NULL DEFAULT 0
+          );
+          INSERT INTO alert_events_migrated (
+            id, symbol, name, trade_date, minute_index, event_type,
+            direction, slope, window_multiple, cum_ratio,
+            rule_key, threshold_meta_json, plugin_meta_json, message, created_at, is_read
+          )
+          SELECT
+            id, symbol, name, trade_date, minute_index, ${selectEventType},
+            direction, slope, window_multiple, cum_ratio,
+            ${selectRuleKey}, ${selectThresholdMeta}, ${selectPluginMeta}, message, created_at, ${selectIsRead}
+          FROM alert_events;
+          DROP TABLE alert_events;
+          ALTER TABLE alert_events_migrated RENAME TO alert_events;
+          CREATE INDEX IF NOT EXISTS idx_alert_events_trade_date
+            ON alert_events (trade_date);
+          CREATE INDEX IF NOT EXISTS idx_alert_events_trade_date_rule_key
+            ON alert_events (trade_date, rule_key);
+        `);
+
+        if (prevSeq > 0) {
+          const curSeqRow = this.db
+            .prepare("SELECT seq FROM sqlite_sequence WHERE name = 'alert_events'")
+            .get() as { seq: number } | undefined;
+          if (!curSeqRow) {
+            this.db
+              .prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('alert_events', ?)")
+              .run(prevSeq);
+          } else if (curSeqRow.seq < prevSeq) {
+            this.db
+              .prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'alert_events'")
+              .run(prevSeq);
+          }
+        }
+      });
+    } else {
+      if (!alertColMap.has('plugin_meta_json')) {
+        this.db.exec('ALTER TABLE alert_events ADD COLUMN plugin_meta_json TEXT;');
+      }
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_alert_events_trade_date_rule_key
+          ON alert_events (trade_date, rule_key);
+      `);
+    }
+
+    // 兼容旧版数据库平滑迁移：允许 intraday_bars.bar_turnover 为 NULL（跨缺口未知增量不补零、不伪造）
+    const barColumns = this.db.prepare('PRAGMA table_info(intraday_bars)').all() as Array<{
+      name: string;
+      notnull: number;
+    }>;
+    const barTurnoverCol = barColumns.find((col) => col.name === 'bar_turnover');
+    if (barTurnoverCol && barTurnoverCol.notnull === 1) {
+      this.runInTransaction(() => {
+        this.db.exec(`
+          CREATE TABLE intraday_bars_migrated (
+            symbol TEXT NOT NULL,
+            trade_date TEXT NOT NULL,
+            minute_index INTEGER NOT NULL,
+            minute_str TEXT NOT NULL,
+            price REAL NOT NULL,
+            cum_volume REAL NOT NULL,
+            cum_turnover REAL NOT NULL,
+            bar_turnover REAL,
+            source TEXT NOT NULL,
+            PRIMARY KEY (symbol, trade_date, minute_index)
+          );
+          INSERT INTO intraday_bars_migrated (
+            symbol, trade_date, minute_index, minute_str,
+            price, cum_volume, cum_turnover, bar_turnover, source
+          )
+          SELECT
+            symbol, trade_date, minute_index, minute_str,
+            price, cum_volume, cum_turnover, bar_turnover, source
+          FROM intraday_bars;
+          DROP TABLE intraday_bars;
+          ALTER TABLE intraday_bars_migrated RENAME TO intraday_bars;
+          CREATE INDEX IF NOT EXISTS idx_intraday_bars_trade_date
+            ON intraday_bars (trade_date);
+        `);
+      });
+    }
   }
 
   /** 在单个 SQLite 事务中执行操作，异常时自动回滚 */
@@ -230,7 +382,7 @@ export class AppDatabase {
           b.price,
           b.cumVolume,
           b.cumTurnover,
-          b.barTurnover,
+          b.barTurnover ?? null,
           b.source
         );
       }
@@ -254,7 +406,7 @@ export class AppDatabase {
       price: number;
       cum_volume: number;
       cum_turnover: number;
-      bar_turnover: number;
+      bar_turnover: number | null;
       source: string;
     }>;
 
@@ -277,6 +429,35 @@ export class AppDatabase {
       .prepare('SELECT DISTINCT trade_date FROM intraday_bars ORDER BY trade_date DESC')
       .all() as Array<{ trade_date: string }>;
     return rows.map((r) => r.trade_date);
+  }
+
+  /** 查询本地已录制交易日及其沪深两市核心成分分钟条数摘要（降序） */
+  getRecordedDateSummaries(): Array<{
+    tradeDate: string;
+    shBarCount: number;
+    szBarCount: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           trade_date,
+           SUM(CASE WHEN symbol = '000001.SH' THEN 1 ELSE 0 END) AS sh_bar_count,
+           SUM(CASE WHEN symbol = '399106.SZ' THEN 1 ELSE 0 END) AS sz_bar_count
+         FROM intraday_bars
+         GROUP BY trade_date
+         ORDER BY trade_date DESC`
+      )
+      .all() as Array<{
+      trade_date: string;
+      sh_bar_count: number;
+      sz_bar_count: number;
+    }>;
+
+    return rows.map((r) => ({
+      tradeDate: r.trade_date,
+      shBarCount: Number(r.sh_bar_count ?? 0),
+      szBarCount: Number(r.sz_bar_count ?? 0),
+    }));
   }
 
   /** 查询早于指定交易日的最近 limit 个已录制交易日（降序） */
@@ -454,27 +635,32 @@ export class AppDatabase {
   // ---------------------------------------------------------------------------
 
   insertAlertEvent(event: AlertEventInput): number {
+    const eventType: AlertEventType = event.eventType ?? 'VOLUME_SLOPE';
+    const thresholdMetaJson = event.thresholdMeta ? JSON.stringify(event.thresholdMeta) : null;
+    const pluginMetaJson = event.pluginMeta ? JSON.stringify(event.pluginMeta) : null;
     const result = this.db
       .prepare(
         `INSERT INTO alert_events (
-           symbol, name, trade_date, minute_index, direction,
-           slope, window_multiple, cum_ratio, message, created_at, event_type, fusion_meta_json
+           symbol, name, trade_date, minute_index, event_type, direction,
+           slope, window_multiple, cum_ratio, rule_key, threshold_meta_json, plugin_meta_json, message, created_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         event.symbol,
         event.name,
         event.tradeDate,
         event.minuteIndex,
-        event.direction,
-        event.slope,
-        event.windowMultiple,
-        event.cumRatio,
+        eventType,
+        event.direction ?? null,
+        event.slope ?? null,
+        event.windowMultiple ?? null,
+        event.cumRatio ?? null,
+        event.ruleKey ?? null,
+        thresholdMetaJson,
+        pluginMetaJson,
         event.message,
-        event.createdAt,
-        event.eventType ?? null,
-        event.fusionMeta ? JSON.stringify(event.fusionMeta) : null
+        event.createdAt
       );
     return Number(result.lastInsertRowid);
   }
@@ -484,8 +670,9 @@ export class AppDatabase {
       tradeDate
         ? this.db
             .prepare(
-              `SELECT id, symbol, name, trade_date, minute_index, direction,
-                      slope, window_multiple, cum_ratio, message, created_at, is_read, event_type, fusion_meta_json
+              `SELECT id, symbol, name, trade_date, minute_index, event_type, direction,
+                      slope, window_multiple, cum_ratio, rule_key, threshold_meta_json,
+                      plugin_meta_json, message, created_at, is_read
                FROM alert_events
                WHERE trade_date = ?
                ORDER BY created_at DESC, id DESC
@@ -494,8 +681,9 @@ export class AppDatabase {
             .all(tradeDate, limit)
         : this.db
             .prepare(
-              `SELECT id, symbol, name, trade_date, minute_index, direction,
-                      slope, window_multiple, cum_ratio, message, created_at, is_read, event_type, fusion_meta_json
+              `SELECT id, symbol, name, trade_date, minute_index, event_type, direction,
+                      slope, window_multiple, cum_ratio, rule_key, threshold_meta_json,
+                      plugin_meta_json, message, created_at, is_read
                FROM alert_events
                ORDER BY created_at DESC, id DESC
                LIMIT ?`
@@ -507,33 +695,122 @@ export class AppDatabase {
       name: string;
       trade_date: string;
       minute_index: number;
-      direction: string;
-      slope: number;
-      window_multiple: number;
-      cum_ratio: number;
+      event_type: string | null;
+      direction: string | null;
+      slope: number | null;
+      window_multiple: number | null;
+      cum_ratio: number | null;
+      rule_key: string | null;
+      threshold_meta_json: string | null;
+      plugin_meta_json: string | null;
       message: string;
       created_at: number;
       is_read: number;
-      event_type: string | null;
-      fusion_meta_json: string | null;
     }>;
 
-    return rows.map((r) => ({
-      id: r.id,
-      symbol: r.symbol,
-      name: r.name,
-      tradeDate: r.trade_date,
-      minuteIndex: r.minute_index,
-      direction: r.direction as AlertDirection,
-      slope: r.slope,
-      windowMultiple: r.window_multiple,
-      cumRatio: r.cum_ratio,
-      message: r.message,
-      createdAt: r.created_at,
-      isRead: r.is_read === 1,
-      eventType: r.event_type as AlertEventInput['eventType'] ?? undefined,
-      fusionMeta: r.fusion_meta_json ? JSON.parse(r.fusion_meta_json) : null,
-    }));
+    return rows.map((r) => {
+      let thresholdMeta: ThresholdAlertMeta | null = null;
+      if (r.threshold_meta_json) {
+        try {
+          thresholdMeta = JSON.parse(r.threshold_meta_json) as ThresholdAlertMeta;
+        } catch {
+          thresholdMeta = null;
+        }
+      }
+      let pluginMeta: PluginAlertMeta | null = null;
+      if (r.plugin_meta_json) {
+        try {
+          pluginMeta = JSON.parse(r.plugin_meta_json) as PluginAlertMeta;
+        } catch {
+          pluginMeta = null;
+        }
+      }
+      return {
+        id: r.id,
+        symbol: r.symbol,
+        name: r.name,
+        tradeDate: r.trade_date,
+        minuteIndex: r.minute_index,
+        eventType: (r.event_type ?? 'VOLUME_SLOPE') as AlertEventType,
+        direction: (r.direction ?? null) as AlertDirection | null,
+        slope: r.slope,
+        windowMultiple: r.window_multiple,
+        cumRatio: r.cum_ratio,
+        ruleKey: r.rule_key,
+        thresholdMeta,
+        pluginMeta,
+        message: r.message,
+        createdAt: r.created_at,
+        isRead: r.is_read === 1,
+      };
+    });
+  }
+
+  /**
+   * 查询指定交易日已落盘触发的内置阈值规则 ruleKey 集合（严格排除 PLUGIN: 前缀，避免污染 ThresholdAlertEngine）
+   */
+  getTriggeredRuleKeys(tradeDate: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT rule_key
+         FROM alert_events
+         WHERE trade_date = ?
+           AND rule_key IS NOT NULL
+           AND rule_key != ''
+           AND rule_key NOT LIKE ?`
+      )
+      .all(tradeDate, `${PLUGIN_RULE_KEY_PREFIX}%`) as Array<{ rule_key: string }>;
+    return rows.map((r) => r.rule_key);
+  }
+
+  /** 查询指定交易日已落盘触发的插件规则键集合（仅返回 PLUGIN: 前缀键，供 PluginSignalGate 水合） */
+  getTriggeredPluginRuleKeys(tradeDate: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT rule_key
+         FROM alert_events
+         WHERE trade_date = ?
+           AND rule_key LIKE ?`
+      )
+      .all(tradeDate, `${PLUGIN_RULE_KEY_PREFIX}%`) as Array<{ rule_key: string }>;
+    return rows.map((r) => r.rule_key);
+  }
+
+  /** 统计指定交易日各插件已触发的 PLUGIN_SIGNAL 数量（用于重启后恢复每日 100 条硬限流计数） */
+  getPluginDailyAlertCounts(tradeDate: string): Record<string, number> {
+    const rows = this.db
+      .prepare(
+        `SELECT plugin_meta_json, rule_key
+         FROM alert_events
+         WHERE trade_date = ? AND event_type = 'PLUGIN_SIGNAL'`
+      )
+      .all(tradeDate) as Array<{ plugin_meta_json: string | null; rule_key: string | null }>;
+
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      let pluginId: string | null = null;
+      if (row.plugin_meta_json) {
+        try {
+          const parsed = JSON.parse(row.plugin_meta_json) as { pluginId?: unknown };
+          if (typeof parsed.pluginId === 'string' && parsed.pluginId) {
+            pluginId = parsed.pluginId;
+          }
+        } catch {
+          pluginId = null;
+        }
+      }
+      if (!pluginId && row.rule_key && row.rule_key.startsWith(PLUGIN_RULE_KEY_PREFIX)) {
+        const rest = row.rule_key.slice(PLUGIN_RULE_KEY_PREFIX.length);
+        const colonIdx = rest.indexOf(':');
+        if (colonIdx > 0) {
+          pluginId = rest.slice(0, colonIdx);
+        }
+      }
+      if (pluginId) {
+        counts[pluginId] = (counts[pluginId] ?? 0) + 1;
+      }
+    }
+    return counts;
   }
 
   /** 将指定 ID 的异动事件标记为已读 */
@@ -587,6 +864,163 @@ export class AppDatabase {
       result[r.key] = JSON.parse(r.value_json);
     }
     return result;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7. installed_plugins
+  // ---------------------------------------------------------------------------
+
+  upsertInstalledPlugin(record: InstalledPluginRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO installed_plugins (
+           id, file_name, module_format, enabled, replay_enabled,
+           config_json, manifest_json, sha256, installed_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           file_name = excluded.file_name,
+           module_format = excluded.module_format,
+           enabled = excluded.enabled,
+           replay_enabled = excluded.replay_enabled,
+           config_json = excluded.config_json,
+           manifest_json = COALESCE(excluded.manifest_json, installed_plugins.manifest_json),
+           sha256 = excluded.sha256,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        record.id,
+        record.fileName,
+        record.moduleFormat,
+        record.enabled ? 1 : 0,
+        record.replayEnabled ? 1 : 0,
+        record.configJson,
+        record.manifestJson ?? null,
+        record.sha256,
+        record.installedAt,
+        record.updatedAt
+      );
+  }
+
+  getInstalledPlugins(): InstalledPluginRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, file_name, module_format, enabled, replay_enabled,
+                config_json, manifest_json, sha256, installed_at, updated_at
+         FROM installed_plugins
+         ORDER BY installed_at ASC, id ASC`
+      )
+      .all() as Array<{
+      id: string;
+      file_name: string;
+      module_format: string;
+      enabled: number;
+      replay_enabled: number;
+      config_json: string;
+      manifest_json: string | null;
+      sha256: string;
+      installed_at: number;
+      updated_at: number;
+    }>;
+
+    return rows.map((r) => ({
+      id: r.id,
+      fileName: r.file_name,
+      moduleFormat: (r.module_format === 'cjs' ? 'cjs' : 'esm') as PluginModuleFormat,
+      enabled: r.enabled === 1,
+      replayEnabled: r.replay_enabled === 1,
+      configJson: r.config_json,
+      manifestJson: r.manifest_json ?? null,
+      sha256: r.sha256,
+      installedAt: r.installed_at,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  getInstalledPlugin(id: string): InstalledPluginRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, file_name, module_format, enabled, replay_enabled,
+                config_json, manifest_json, sha256, installed_at, updated_at
+         FROM installed_plugins
+         WHERE id = ?`
+      )
+      .get(id) as
+      | {
+          id: string;
+          file_name: string;
+          module_format: string;
+          enabled: number;
+          replay_enabled: number;
+          config_json: string;
+          manifest_json: string | null;
+          sha256: string;
+          installed_at: number;
+          updated_at: number;
+        }
+      | undefined;
+
+    if (!row) return null;
+    return {
+      id: row.id,
+      fileName: row.file_name,
+      moduleFormat: (row.module_format === 'cjs' ? 'cjs' : 'esm') as PluginModuleFormat,
+      enabled: row.enabled === 1,
+      replayEnabled: row.replay_enabled === 1,
+      configJson: row.config_json,
+      manifestJson: row.manifest_json ?? null,
+      sha256: row.sha256,
+      installedAt: row.installed_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  updateInstalledPlugin(
+    id: string,
+    patch: {
+      fileName?: string;
+      moduleFormat?: PluginModuleFormat;
+      enabled?: boolean;
+      replayEnabled?: boolean;
+      configJson?: string;
+      manifestJson?: string | null;
+      sha256?: string;
+      updatedAt?: number;
+    }
+  ): boolean {
+    const existing = this.getInstalledPlugin(id);
+    if (!existing) return false;
+
+    const result = this.db
+      .prepare(
+        `UPDATE installed_plugins
+         SET file_name = ?,
+             module_format = ?,
+             enabled = ?,
+             replay_enabled = ?,
+             config_json = ?,
+             manifest_json = ?,
+             sha256 = ?,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.fileName ?? existing.fileName,
+        patch.moduleFormat ?? existing.moduleFormat,
+        (patch.enabled ?? existing.enabled) ? 1 : 0,
+        (patch.replayEnabled ?? existing.replayEnabled) ? 1 : 0,
+        patch.configJson ?? existing.configJson,
+        patch.manifestJson !== undefined ? patch.manifestJson : (existing.manifestJson ?? null),
+        patch.sha256 ?? existing.sha256,
+        patch.updatedAt ?? Date.now(),
+        id
+      );
+    return Number(result.changes) > 0;
+  }
+
+  removeInstalledPlugin(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM installed_plugins WHERE id = ?').run(id);
+    return Number(result.changes) > 0;
   }
 
   // ---------------------------------------------------------------------------
@@ -665,36 +1099,6 @@ export class AppDatabase {
       distinctBarDatesCount: countOf('SELECT COUNT(DISTINCT trade_date) AS cnt FROM intraday_bars'),
     };
   }
-
-  getFusionPositions(): FusionPositionRow[] {
-    const rows = this.db.prepare('SELECT * FROM fusion_positions ORDER BY symbol').all() as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      symbol: String(r.symbol), name: String(r.name), status: r.status === 'OPEN' ? 'OPEN' : 'CLOSED',
-      entryDate: (r.entry_date as string | null) ?? null, entryMinuteIndex: (r.entry_minute_index as number | null) ?? null,
-      entryPrice: (r.entry_price as number | null) ?? null, entryDayMaxPrice: (r.entry_day_max_price as number | null) ?? null,
-      holdTradingDays: Number(r.hold_trading_days ?? 0), lastEvalDate: (r.last_eval_date as string | null) ?? null,
-      lastEvalMinuteIndex: (r.last_eval_minute_index as number | null) ?? null, refHigh: (r.ref_high as number | null) ?? null,
-      seenPullback: Number(r.seen_pullback) === 1, troughSinceHigh: (r.trough_since_high as number | null) ?? null,
-      inSurge: Number(r.in_surge) === 1, surgeStartMinuteIndex: (r.surge_start_minute_index as number | null) ?? null,
-      surgeMaxPrice: (r.surge_max_price as number | null) ?? null, surgeVolSum: Number(r.surge_vol_sum ?? 0), surgeVolCount: Number(r.surge_vol_count ?? 0),
-      seenAboveVwap: Number(r.seen_above_vwap) === 1, belowVwapCount: Number(r.below_vwap_count ?? 0),
-      pendingExitReason: (r.pending_exit_reason as FusionPositionRow['pendingExitReason']) ?? null,
-      entriesTodayDate: (r.entries_today_date as string | null) ?? null, entriesTodayCount: Number(r.entries_today_count ?? 0), updatedAt: Number(r.updated_at),
-    }));
-  }
-
-  upsertFusionPosition(row: FusionPositionRow): void {
-    const values = [row.symbol, row.name, row.status, row.entryDate, row.entryMinuteIndex, row.entryPrice, row.entryDayMaxPrice, row.holdTradingDays, row.lastEvalDate, row.lastEvalMinuteIndex, row.refHigh, row.seenPullback ? 1 : 0, row.troughSinceHigh, row.inSurge ? 1 : 0, row.surgeStartMinuteIndex, row.surgeMaxPrice, row.surgeVolSum, row.surgeVolCount, row.seenAboveVwap ? 1 : 0, row.belowVwapCount, row.pendingExitReason, row.entriesTodayDate, row.entriesTodayCount, row.updatedAt];
-    this.db.prepare(`INSERT OR REPLACE INTO fusion_positions (symbol,name,status,entry_date,entry_minute_index,entry_price,entry_day_max_price,hold_trading_days,last_eval_date,last_eval_minute_index,ref_high,seen_pullback,trough_since_high,in_surge,surge_start_minute_index,surge_max_price,surge_vol_sum,surge_vol_count,seen_above_vwap,below_vwap_count,pending_exit_reason,entries_today_date,entries_today_count,updated_at) VALUES (${values.map(() => '?').join(',')})`).run(...values);
-  }
-
-  deleteFusionPosition(symbol: string): void { this.db.prepare('DELETE FROM fusion_positions WHERE symbol = ?').run(symbol.trim().toUpperCase()); }
-  markFusionPositionSource(symbol: string, source: 'MANUAL' | 'AUTO'): void { this.db.prepare('UPDATE fusion_positions SET source = ? WHERE symbol = ?').run(source, symbol.trim().toUpperCase()); }
-  getFusionTrades(limit = 500): import('../../shared/types').FusionTradeRow[] { return this.db.prepare('SELECT id,symbol,name,action,trade_date,minute_index,price,quantity,fee,pnl,reason,created_at FROM fusion_trades ORDER BY created_at DESC,id DESC LIMIT ?').all(limit).map((r) => { const x = r as Record<string, unknown>; return { id: Number(x.id), symbol: String(x.symbol), name: String(x.name), action: x.action === 'SELL' ? 'SELL' : 'BUY', tradeDate: String(x.trade_date), minuteIndex: x.minute_index as number | null, price: Number(x.price), quantity: Number(x.quantity), fee: Number(x.fee), pnl: x.pnl as number | null, reason: String(x.reason), createdAt: Number(x.created_at) }; }); }
-  insertFusionTrade(event: AlertEventInput): void { const meta = event.fusionMeta; if (!meta || !event.eventType) return; this.db.prepare('INSERT INTO fusion_trades (symbol,name,action,trade_date,minute_index,price,quantity,fee,pnl,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(event.symbol, event.name, meta.action, event.tradeDate, event.minuteIndex, meta.triggerPrice, 1, 0, meta.unrealizedPct === null || meta.unrealizedPct === undefined ? null : meta.unrealizedPct / 100, meta.ruleSummary || event.message, event.createdAt); }
-  insertFusionTradeRecord(record: Omit<import('../../shared/types').FusionTradeRow, 'id'>): void { this.db.prepare('INSERT INTO fusion_trades (symbol,name,action,trade_date,minute_index,price,quantity,fee,pnl,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(record.symbol, record.name, record.action, record.tradeDate, record.minuteIndex, record.price, record.quantity, record.fee, record.pnl, record.reason, record.createdAt); }
-  deleteFusionTrade(id: number): void { this.db.prepare('DELETE FROM fusion_trades WHERE id = ?').run(id); }
-  deleteFusionSymbolTrades(symbol: string): void { this.db.prepare('DELETE FROM fusion_trades WHERE symbol = ?').run(symbol.trim().toUpperCase()); }
 
   close(): void {
     if (!this.closed) {

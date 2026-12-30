@@ -231,6 +231,36 @@ describe('trayTooltip and trayIcon', () => {
     expect(degradedMissing).toContain('不可用');
     expect(degradedMissing).toContain('降级');
     expect(degradedMissing).not.toContain('0元');
+
+    // 默认 prev_day 模式不追加额外基线标签
+    expect(expanding).not.toContain('较近');
+    expect(expanding).not.toContain('基线回退');
+
+    // 近 N 日均值基线同步展示实际可用天数
+    const avg5State = makeDashboardState({ cumTurnover: 1.28e12, volumeState: 'EXPANDING', cumRatioPct: 12.4 });
+    avg5State.marketTotal.baselineMeta = {
+      requestedMode: 'avg_5d',
+      effectiveMode: 'avg_5d',
+      targetDays: 5,
+      sampleDays: 4,
+      fallbackToPrevDay: false,
+      sampleDates: ['2026-11-24', '2026-11-23', '2026-11-20', '2026-11-19'],
+    };
+    const avgTip = formatTrayTooltip(avg5State);
+    expect(avgTip).toContain('较近 4 日同期');
+
+    // 样本不足回退时显式标注「基线回退：上一交易日」
+    const fallbackState = makeDashboardState({ cumTurnover: 1.28e12, volumeState: 'EXPANDING', cumRatioPct: 12.4 });
+    fallbackState.marketTotal.baselineMeta = {
+      requestedMode: 'avg_5d',
+      effectiveMode: 'prev_day',
+      targetDays: 5,
+      sampleDays: 1,
+      fallbackToPrevDay: true,
+      sampleDates: ['2026-11-24'],
+    };
+    const fallbackTip = formatTrayTooltip(fallbackState);
+    expect(fallbackTip).toContain('基线回退：上一交易日');
   });
 
   it('generates valid distinct PNG buffers for all tray icon moods', () => {
@@ -311,6 +341,7 @@ describe('TrayManager', () => {
         hudPosition: null,
         hudSize: null,
         hudOpacity: 0.9,
+        uiZoomFactor: 1,
         alwaysOnTop: true,
         muted: false,
         bossKey: 'Alt+Shift+A',
@@ -333,6 +364,7 @@ describe('TrayManager', () => {
       activeDetailSymbol: 'MARKET_TOTAL',
       activeDetailTab: 'chart',
       detailFocusSeq: 0,
+      cleanupPromptSeq: 0,
       isDev: true,
       ...overrides,
     };
@@ -348,6 +380,7 @@ describe('TrayManager', () => {
       onToggleAutoLaunch: vi.fn(),
       onRefreshNow: vi.fn(),
       onOpenSettings: vi.fn(),
+      onRequestUninstallCleanup: vi.fn(),
       onSimulateAlert: vi.fn(),
       onQuit: vi.fn(),
     };
@@ -369,6 +402,7 @@ describe('TrayManager', () => {
     expect(labels).toContain('打开设置');
     expect(labels).toContain('开发测试：模拟急放告警');
     expect(labels).toContain('开发测试：模拟急缩告警');
+    expect(labels).toContain('卸载清理…');
     expect(labels).toContain('退出');
 
     // 点击托盘图标切换悬浮窗
@@ -389,6 +423,10 @@ describe('TrayManager', () => {
     (simSurge?.click as () => void)?.();
     expect(actions.onSimulateAlert).toHaveBeenCalledWith('SURGE');
 
+    const cleanupItem = devMenu.find((i) => i.label === '卸载清理…');
+    (cleanupItem?.click as () => void)?.();
+    expect(actions.onRequestUninstallCleanup).toHaveBeenCalledTimes(1);
+
     const quitItem = devMenu.find((i) => i.label === '退出');
     (quitItem?.click as () => void)?.();
     expect(actions.onQuit).toHaveBeenCalledTimes(1);
@@ -403,6 +441,7 @@ describe('TrayManager', () => {
           hudPosition: null,
           hudSize: null,
           hudOpacity: 0.9,
+          uiZoomFactor: 1,
           alwaysOnTop: true,
           muted: false,
           bossKey: 'Alt+Shift+A',
@@ -428,6 +467,75 @@ describe('TrayManager', () => {
     expect(trayInstance.destroyed).toBe(true);
   });
 
+  it('exposes UI zoom submenu in tray menu with checked preset and reset action', () => {
+    const onSetUiZoomFactor = vi.fn();
+    const trayMgr = new TrayManager(
+      {
+        onToggleHud: vi.fn(),
+        onToggleDetail: vi.fn(),
+        onToggleMinimalMode: vi.fn(),
+        onToggleAlwaysOnTop: vi.fn(),
+        onToggleMuted: vi.fn(),
+        onToggleAutoLaunch: vi.fn(),
+        onSetUiZoomFactor,
+        onRefreshNow: vi.fn(),
+        onOpenSettings: vi.fn(),
+        onQuit: vi.fn(),
+      },
+      'win32'
+    );
+
+    trayMgr.init(makeShellState(), makeDashboardState());
+    const initialMenu = mockBuiltMenuTemplates[mockBuiltMenuTemplates.length - 1];
+    const zoomMenu = initialMenu.find((i) => i.label === '界面缩放 (100%)');
+    expect(zoomMenu).toBeDefined();
+    const submenu = (zoomMenu?.submenu ?? []) as Array<Record<string, unknown>>;
+    expect(submenu.find((i) => i.label === '100%（默认）')?.checked).toBe(true);
+    expect(submenu.find((i) => i.label === '恢复默认 (100%)')?.enabled).toBe(false);
+
+    const item125 = submenu.find((i) => i.label === '125%');
+    (item125?.click as () => void)?.();
+    expect(onSetUiZoomFactor).toHaveBeenCalledWith(1.25);
+
+    trayMgr.updateShellState(
+      makeShellState({
+        settings: {
+          ...makeShellState().settings,
+          uiZoomFactor: 1.25,
+        },
+      })
+    );
+    const updatedMenu = mockBuiltMenuTemplates[mockBuiltMenuTemplates.length - 1];
+    const updatedZoomMenu = updatedMenu.find((i) => i.label === '界面缩放 (125%)');
+    const updatedSubmenu = (updatedZoomMenu?.submenu ?? []) as Array<Record<string, unknown>>;
+    expect(updatedSubmenu.find((i) => i.label === '125%')?.type).toBe('checkbox');
+    expect(updatedSubmenu.find((i) => i.label === '125%')?.checked).toBe(true);
+    const resetItem = updatedSubmenu.find((i) => i.label === '恢复默认 (100%)');
+    expect(resetItem?.enabled).toBe(true);
+    (resetItem?.click as () => void)?.();
+    expect(onSetUiZoomFactor).toHaveBeenCalledWith(1);
+
+    // 处于非预设档位（如 120%）时：标题正确反映 120%，且所有预设项均为 checkbox 且不误勾选首项 90%
+    trayMgr.updateShellState(
+      makeShellState({
+        settings: {
+          ...makeShellState().settings,
+          uiZoomFactor: 1.2,
+        },
+      })
+    );
+    const nonPresetMenu = mockBuiltMenuTemplates[mockBuiltMenuTemplates.length - 1];
+    const nonPresetZoomMenu = nonPresetMenu.find((i) => i.label === '界面缩放 (120%)');
+    expect(nonPresetZoomMenu).toBeDefined();
+    const nonPresetSubmenu = (nonPresetZoomMenu?.submenu ?? []) as Array<Record<string, unknown>>;
+    const presetItems = nonPresetSubmenu.filter((i) => i.type === 'checkbox');
+    expect(presetItems.length).toBeGreaterThan(0);
+    expect(presetItems.every((i) => i.checked === false)).toBe(true);
+    expect(nonPresetSubmenu.find((i) => i.label === '恢复默认 (100%)')?.enabled).toBe(true);
+
+    trayMgr.destroy();
+  });
+
   it('does not bind click-to-toggle on macOS so menu bar click only opens context menu', () => {
     const actions = {
       onToggleHud: vi.fn(),
@@ -438,6 +546,7 @@ describe('TrayManager', () => {
       onToggleAutoLaunch: vi.fn(),
       onRefreshNow: vi.fn(),
       onOpenSettings: vi.fn(),
+      onRequestUninstallCleanup: vi.fn(),
       onQuit: vi.fn(),
     };
 
@@ -447,6 +556,11 @@ describe('TrayManager', () => {
     const macTrayInstance = mockTrayInstances[mockTrayInstances.length - 1];
     expect(macTrayInstance.listeners.has('click')).toBe(false);
     expect(actions.onToggleHud).not.toHaveBeenCalled();
+    const macMenu = mockBuiltMenuTemplates[mockBuiltMenuTemplates.length - 1];
+    const macCleanupItem = macMenu.find((i) => i.label === '卸载清理…');
+    expect(macCleanupItem).toBeDefined();
+    (macCleanupItem?.click as () => void)?.();
+    expect(actions.onRequestUninstallCleanup).toHaveBeenCalledTimes(1);
 
     macTrayMgr.destroy();
     expect(macTrayInstance.destroyed).toBe(true);

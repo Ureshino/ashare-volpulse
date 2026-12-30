@@ -7,6 +7,7 @@ export default defineConfig({
       '@shared': resolve('src/shared'),
       '@core': resolve('src/core'),
       '@main': resolve('src/main'),
+      '@renderer': resolve('src/renderer/src'),
     },
   },
   test: {

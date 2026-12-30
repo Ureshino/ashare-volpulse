@@ -1,12 +1,20 @@
 import type { EChartsCoreOption } from 'echarts/core';
 import {
+  CHART_SLOT_COUNT,
   LUNCH_DIVIDER_SLOT,
   type ChartAlertMarker,
+  type ChartPluginMarker,
   type EnergyChartDataset,
 } from '../../../shared/chartData';
+import type { PluginLineStyle, PluginMarkerShape } from '../../../shared/pluginTypes';
 import { isExchangeFundSymbol } from '../../../shared/constants';
-import { getAlertDirectionMeta } from '../../../shared/alertDirection';
-import { formatSignedPct, formatTurnover, getSignedToneColor } from '../utils/format';
+import {
+  formatBaselineCopy,
+  formatSignedPct,
+  formatTurnover,
+  formatVolumePriceQuadrant,
+  getSignedToneColor,
+} from '../utils/format';
 
 export interface AxisUnitScale {
   divisor: number;
@@ -49,6 +57,66 @@ export function formatAxisNumber(val: number, unit: string): string {
 }
 
 /**
+ * 从 ECharts tooltip 参数安全解析时间轴槽位索引（0..240）：
+ * - 当用户隐藏折线/柱状图仅保留稀疏异动散点时，scatter 的 dataIndex 为散点序号而非时间槽位，
+ *   优先从 axisValueIndex / 散点 meta.slotIndex / 二维坐标 [slotIndex, y] / axisValue 解析真实槽位。
+ */
+export function resolveTooltipSlotIndex(
+  rawParams: unknown,
+  xLabels: readonly string[]
+): number | null {
+  const list = Array.isArray(rawParams) ? rawParams : rawParams ? [rawParams] : [];
+  if (list.length === 0) return null;
+
+  const normalizeSlot = (v: unknown): number | null => {
+    if (typeof v !== 'number' || !Number.isInteger(v)) return null;
+    return v >= 0 && v < xLabels.length ? v : null;
+  };
+
+  for (const rawItem of list) {
+    const item = rawItem as {
+      seriesType?: string;
+      axisValueIndex?: number;
+      axisValue?: string | number;
+      dataIndex?: number;
+      value?: unknown;
+      data?: { value?: unknown; meta?: { slotIndex?: number } };
+    };
+
+    const fromAxisIdx = normalizeSlot(item.axisValueIndex);
+    if (fromAxisIdx !== null) return fromAxisIdx;
+
+    const fromMeta = normalizeSlot(item.data?.meta?.slotIndex);
+    if (fromMeta !== null) return fromMeta;
+
+    const tuple = Array.isArray(item.value)
+      ? item.value
+      : Array.isArray(item.data?.value)
+        ? item.data.value
+        : null;
+    if (tuple && tuple.length > 0) {
+      const fromTuple = normalizeSlot(tuple[0]);
+      if (fromTuple !== null) return fromTuple;
+    }
+
+    if (typeof item.axisValue === 'string') {
+      const matched = xLabels.indexOf(item.axisValue);
+      if (matched >= 0) return matched;
+    } else {
+      const fromAxisNum = normalizeSlot(item.axisValue);
+      if (fromAxisNum !== null) return fromAxisNum;
+    }
+
+    if (item.seriesType !== 'scatter') {
+      const fromDataIdx = normalizeSlot(item.dataIndex);
+      if (fromDataIdx !== null) return fromDataIdx;
+    }
+  }
+
+  return null;
+}
+
+/**
  * 构建上下联动 ECharts 配置：
  * - 单 ECharts 实例双 Grid，axisPointer 严格同步联动，左右留白恒定对齐（防止无价格曲线时裁切下表右轴）
  * - 上图累计成交额与下图 1 分钟增量各自独立选择金额单位（亿 / 万 / 元），杜绝中小盘个股下表刻度全显示 0.0亿
@@ -78,7 +146,8 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
     }
   }
 
-  // 09:25 集合竞价锚点标记（今昨同在 x=0 且高度接近，仅给今竞价画偏移文字标签防止重叠，Tooltip 展示完整今昨竞价）
+  const baselineCopy = formatBaselineCopy(dataset.baselineMeta);
+  // 09:25 集合竞价锚点标记（今/对比基线同在 x=0 且高度接近，仅给今竞价画偏移文字标签防止重叠，Tooltip 展示完整竞价）
   const auctionTodayScaled = scaleCum(dataset.todayAuctionTurnover);
   const auctionPrevScaled = scaleCum(dataset.prevAuctionTurnover);
   const auctionMarkData: Array<{
@@ -97,25 +166,22 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
   }
   if (auctionPrevScaled !== null) {
     auctionMarkData.push({
-      name: '昨竞价',
+      name: baselineCopy.isMultiDay ? '均值竞价' : '昨竞价',
       coord: [0, auctionPrevScaled],
       itemStyle: { color: '#8b949e' },
       label: { show: false },
     });
   }
 
-  // 异动告警散点（急放红 / 急缩绿 / 回踩到位蓝，落在滚动边际量比趋势线上）
+  // 异动告警散点（急放红 / 急缩绿，落在滚动边际量比趋势线上）
   const surgeScatter: Array<{ value: [number, number]; meta: ChartAlertMarker }> = [];
   const shrinkScatter: Array<{ value: [number, number]; meta: ChartAlertMarker }> = [];
-  const pullbackScatter: Array<{ value: [number, number]; meta: ChartAlertMarker }> = [];
   for (const m of dataset.alertMarkers) {
     const point = { value: [m.slotIndex, m.marginalDevPct] as [number, number], meta: m };
     if (m.direction === 'SURGE') {
       surgeScatter.push(point);
-    } else if (m.direction === 'SHRINK') {
-      shrinkScatter.push(point);
     } else {
-      pullbackScatter.push(point);
+      shrinkScatter.push(point);
     }
   }
 
@@ -123,6 +189,120 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
   const marginalLegendName = `滚动${dataset.slopeWindow}m量比`;
   const safeName = escapeHtml(dataset.name);
   const safePriceName = escapeHtml(dataset.priceSeriesName);
+
+  // 过滤可在当前图上渲染的插件折线（MARKET_TOTAL 等无价格轴数据时安全跳过 price 轴折线）
+  const activePluginLines = (dataset.pluginLines ?? []).filter(
+    (line) => line.axis === 'marginal' || hasPrice
+  );
+  const activePluginPriceLines = (dataset.pluginPriceLines ?? []).filter(
+    (line) => line.axis === 'marginal' || hasPrice
+  );
+  const activePluginMarkers = (dataset.pluginMarkers ?? []).filter(
+    (marker) => marker.axis === 'marginal' || hasPrice
+  );
+
+  const mapLineStyle = (style: PluginLineStyle): 'solid' | 'dashed' | 'dotted' => style;
+  const mapMarkerSymbol = (
+    shape: PluginMarkerShape
+  ): { symbol: string; symbolRotate?: number } => {
+    switch (shape) {
+      case 'triangleUp':
+        return { symbol: 'triangle', symbolRotate: 0 };
+      case 'triangleDown':
+        return { symbol: 'triangle', symbolRotate: 180 };
+      case 'diamond':
+        return { symbol: 'diamond' };
+      default:
+        return { symbol: 'circle' };
+    }
+  };
+
+  const pricePluginMarkers: Array<{
+    value: [number, number];
+    symbol: string;
+    symbolRotate?: number;
+    itemStyle: { color: string; borderColor: string; borderWidth: number };
+    label: {
+      show: boolean;
+      formatter: () => string;
+      position: string;
+      color: string;
+      fontSize: number;
+      fontWeight: number;
+    };
+    meta: ChartPluginMarker;
+  }> = [];
+  const marginalPluginMarkers: typeof pricePluginMarkers = [];
+
+  for (const marker of activePluginMarkers) {
+    const resolvedVal =
+      marker.value !== null
+        ? marker.value
+        : marker.axis === 'marginal'
+          ? dataset.marginalDevSeries[marker.slotIndex]
+          : dataset.priceSeries[marker.slotIndex];
+    if (resolvedVal === null || resolvedVal === undefined || !Number.isFinite(resolvedVal)) {
+      continue;
+    }
+    const symInfo = mapMarkerSymbol(marker.shape);
+    const labelText = marker.label;
+    const point = {
+      value: [marker.slotIndex, resolvedVal] as [number, number],
+      symbol: symInfo.symbol,
+      ...(symInfo.symbolRotate !== undefined ? { symbolRotate: symInfo.symbolRotate } : {}),
+      itemStyle: { color: marker.color, borderColor: '#ffffff', borderWidth: 1 },
+      label: {
+        show: true,
+        formatter: () => labelText,
+        position: marker.shape === 'triangleDown' ? 'bottom' : 'top',
+        color: marker.color,
+        fontSize: 10,
+        fontWeight: 600,
+      },
+      meta: marker,
+    };
+    if (marker.axis === 'marginal') {
+      marginalPluginMarkers.push(point);
+    } else {
+      pricePluginMarkers.push(point);
+    }
+  }
+
+  const priceAxisPluginMarkLines = activePluginPriceLines
+    .filter((pl) => pl.axis === 'price')
+    .map((pl) => {
+      const labelText = pl.label;
+      return {
+        yAxis: pl.value,
+        name: pl.label,
+        lineStyle: { color: pl.color, type: mapLineStyle(pl.style), width: 1 },
+        label: {
+          show: true,
+          position: 'insideEndTop' as const,
+          formatter: () => labelText,
+          color: pl.color,
+          fontSize: 10,
+        },
+      };
+    });
+
+  const marginalAxisPluginMarkLines = activePluginPriceLines
+    .filter((pl) => pl.axis === 'marginal')
+    .map((pl) => {
+      const labelText = pl.label;
+      return {
+        yAxis: pl.value,
+        name: pl.label,
+        lineStyle: { color: pl.color, type: mapLineStyle(pl.style), width: 1 },
+        label: {
+          show: true,
+          position: 'insideEndTop' as const,
+          formatter: () => labelText,
+          color: pl.color,
+          fontSize: 10,
+        },
+      };
+    });
 
   // 关键 X 轴刻度：均匀 5 节点（09:30、10:30、11:30/13:00、14:00、15:00），避免 09:25 与 09:30 紧邻重叠
   const keyTickIndices = new Set([1, 61, LUNCH_DIVIDER_SLOT, 181, 240]);
@@ -139,10 +319,10 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
       textStyle: { color: '#8b949e', fontSize: 11 },
       data: [
         '今日累计',
-        '昨日累计',
+        baselineCopy.chartCumLegend,
         ...(hasPrice ? [dataset.priceSeriesName] : []),
         '今日1m增量',
-        '昨日1m增量',
+        baselineCopy.chartBarLegend,
         marginalLegendName,
       ],
     },
@@ -158,15 +338,16 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
       borderColor: 'rgba(139, 148, 158, 0.35)',
       textStyle: { color: '#e6edf3', fontSize: 11 },
       formatter: (rawParams: unknown) => {
-        const list = Array.isArray(rawParams) ? rawParams : [];
-        if (list.length === 0) return '';
-        const slotIndex = Number((list[0] as { dataIndex?: number }).dataIndex ?? 0);
+        const slotIndex = resolveTooltipSlotIndex(rawParams, dataset.xLabels);
+        if (slotIndex === null) return '';
         const timeLabel =
           slotIndex === 0
             ? '09:25（集合竞价锚点）'
             : slotIndex === LUNCH_DIVIDER_SLOT
               ? '13:00（午休折叠衔接）'
-              : escapeHtml(dataset.xLabels[slotIndex] ?? '');
+              : slotIndex === CHART_SLOT_COUNT - 1
+                ? '15:00'
+                : escapeHtml(dataset.xLabels[slotIndex] ?? '');
 
         const tCum = dataset.todayCum[slotIndex];
         const pCum = dataset.prevCum[slotIndex];
@@ -177,12 +358,13 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         const pBar = dataset.prevBar[slotIndex];
         const marginalDevVal = dataset.marginalDevSeries[slotIndex];
         const slopeVal = dataset.slopeSeries[slotIndex];
+        const quadrantVal = slotIndex > 0 ? (dataset.quadrantSeries?.[slotIndex] ?? null) : null;
 
         const lines: string[] = [
           `<div style="font-weight:600;margin-bottom:4px;">${safeName} · ${timeLabel}</div>`,
         ];
         lines.push(`<div>今日累计：<b>${formatTurnover(tCum)}</b></div>`);
-        lines.push(`<div>昨日同期：${formatTurnover(pCum)}</div>`);
+        lines.push(`<div>${baselineCopy.tooltipBaselineLabel}：${formatTurnover(pCum)}</div>`);
         if (diff !== null && pct !== null) {
           const color = getSignedToneColor(pct);
           const sign = diff > 0 ? '+' : diff < 0 ? '-' : '';
@@ -192,22 +374,17 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         }
         if (priceVal !== null) {
           const priceDigits = isExchangeFundSymbol(dataset.symbol) ? 3 : 2;
-          // 分时价后面附当日涨跌幅（相对昨收），粗体强调；昨收缺失时只显示价格、不臆造涨跌幅。
-          // 颜色仍遵循 A 股红涨绿跌硬约束（涨=粗体红、跌=粗体绿、平=粗体中性）。
-          let priceSuffix = '';
-          const preClose = dataset.pricePrevClose;
-          if (preClose !== null && Number.isFinite(preClose) && preClose > 0) {
-            const pct = ((priceVal - preClose) / preClose) * 100;
-            const color = getSignedToneColor(pct);
-            priceSuffix = ` <span style="color:${color};font-weight:700;">${formatSignedPct(pct, 2)}</span>`;
-          }
+          lines.push(`<div>${safePriceName}：<b>${priceVal.toFixed(priceDigits)}</b></div>`);
+        }
+        if (quadrantVal !== null) {
+          const qMeta = formatVolumePriceQuadrant(quadrantVal);
           lines.push(
-            `<div>${safePriceName}：<b>${priceVal.toFixed(priceDigits)}</b>${priceSuffix}</div>`
+            `<div style="margin-top:2px;">量价状态：<span style="display:inline-block;padding:0 5px;border-radius:999px;font-size:10px;font-weight:600;line-height:1.5;background:${qMeta.bgColor};color:${qMeta.textColor};border:1px solid ${qMeta.borderColor};">${qMeta.label}</span></div>`
           );
         }
         if (slotIndex > 0) {
           lines.push(
-            `<div style="margin-top:3px;border-top:1px solid rgba(139,148,158,0.2);padding-top:3px;">1m 增量：今 ${formatTurnover(tBar)} / 昨 ${formatTurnover(pBar)}</div>`
+            `<div style="margin-top:3px;border-top:1px solid rgba(139,148,158,0.2);padding-top:3px;">1m 增量：今 ${formatTurnover(tBar)} / ${baselineCopy.tooltipBarShortLabel} ${formatTurnover(pBar)}</div>`
           );
           if (marginalDevVal !== null) {
             const mc = getSignedToneColor(marginalDevVal);
@@ -225,14 +402,28 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         }
         const markersHere = dataset.alertMarkers.filter((m) => m.slotIndex === slotIndex);
         for (const m of markersHere) {
-          const dirMeta = getAlertDirectionMeta(m.direction);
-          const mc =
-            m.direction === 'SURGE' ? '#ff7b72' : m.direction === 'SHRINK' ? '#56d364' : '#58a6ff';
+          const mc = m.direction === 'SURGE' ? '#ff7b72' : '#56d364';
           const tag = m.isReplay ? '[回放] ' : m.isSimulated ? '[模拟测试] ' : '';
-          const suffix =
-            m.direction === 'PULLBACK' ? '' : ` (${m.windowMultiple.toFixed(2)}x)`;
           lines.push(
-            `<div style="color:${mc};margin-top:3px;">● ${tag}${dirMeta.label}${suffix}</div>`
+            `<div style="color:${mc};margin-top:3px;">● ${tag}${m.direction === 'SURGE' ? '快速放量' : '快速缩量'} (${m.windowMultiple.toFixed(2)}x)</div>`
+          );
+        }
+        // 插件叠加折线与点位标注（强制标注 [插件名] 并全量 escapeHtml 防 XSS）
+        const priceDigits = isExchangeFundSymbol(dataset.symbol) ? 3 : 2;
+        for (const pline of activePluginLines) {
+          const v = pline.data[slotIndex];
+          if (v === null || v === undefined || !Number.isFinite(v)) continue;
+          const formatted =
+            pline.axis === 'marginal' ? formatSignedPct(v, 1) : v.toFixed(priceDigits);
+          lines.push(
+            `<div style="margin-top:2px;"><span style="color:${pline.color};">━</span> [${escapeHtml(pline.pluginName)}] ${escapeHtml(pline.name)}：<b>${formatted}</b></div>`
+          );
+        }
+        const pluginMarkersHere = activePluginMarkers.filter((m) => m.slotIndex === slotIndex);
+        for (const pm of pluginMarkersHere) {
+          const detailSuffix = pm.detail ? ` · ${escapeHtml(pm.detail)}` : '';
+          lines.push(
+            `<div style="color:${pm.color};margin-top:3px;">◆ [${escapeHtml(pm.pluginName)}] ${escapeHtml(pm.label)}${detailSuffix}</div>`
           );
         }
         return lines.join('');
@@ -453,9 +644,9 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
           data: [{ xAxis: LUNCH_DIVIDER_SLOT }],
         },
       },
-      // 昨日同期累计成交额虚线
+      // 对比基线累计成交额虚线（默认昨日累计；均值模式为近 N 日均值累计）
       {
-        name: '昨日累计',
+        name: baselineCopy.chartCumLegend,
         type: 'line',
         xAxisIndex: 0,
         yAxisIndex: 0,
@@ -480,12 +671,54 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
               lineStyle: { color: '#58a6ff', width: 1.3 },
               itemStyle: { color: '#58a6ff' },
               data: dataset.priceSeries,
+              ...(priceAxisPluginMarkLines.length > 0
+                ? {
+                    markLine: {
+                      silent: true,
+                      symbol: ['none', 'none'],
+                      data: priceAxisPluginMarkLines,
+                    },
+                  }
+                : {}),
             },
           ]
         : []),
-      // 下图：昨日 1 分钟增量柱
+      // 插件叠加折线（命名空间 id = plugin:<pluginId>:<lineId> 防撞名，绝不补零）
+      ...activePluginLines.map((pline) => ({
+        id: pline.seriesKey,
+        name: `[${pline.pluginName}] ${pline.name}`,
+        type: 'line' as const,
+        xAxisIndex: pline.axis === 'marginal' ? 1 : 0,
+        yAxisIndex: pline.axis === 'marginal' ? 3 : 1,
+        showSymbol: false,
+        connectNulls: false,
+        z: 5,
+        lineStyle: {
+          color: pline.color,
+          width: pline.width,
+          type: mapLineStyle(pline.style),
+        },
+        itemStyle: { color: pline.color },
+        data: pline.data,
+      })),
+      // 插件主图点位标注（仅在存在价格/点位轴数据时渲染）
+      ...(hasPrice && pricePluginMarkers.length > 0
+        ? [
+            {
+              id: 'plugin:__markers__:price',
+              name: '插件价格标注',
+              type: 'scatter' as const,
+              xAxisIndex: 0,
+              yAxisIndex: 1,
+              symbolSize: 10,
+              z: 7,
+              data: pricePluginMarkers,
+            },
+          ]
+        : []),
+      // 下图：对比基线 1 分钟增量柱
       {
-        name: '昨日1m增量',
+        name: baselineCopy.chartBarLegend,
         type: 'bar',
         xAxisIndex: 1,
         yAxisIndex: 2,
@@ -540,9 +773,24 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
           symbol: ['none', 'none'],
           lineStyle: { color: 'rgba(210, 168, 255, 0.3)', type: 'dotted', width: 1 },
           label: { show: false },
-          data: [{ yAxis: 0 }],
+          data: [{ yAxis: 0 }, ...marginalAxisPluginMarkLines],
         },
       },
+      // 插件副图边际轴点位标注
+      ...(marginalPluginMarkers.length > 0
+        ? [
+            {
+              id: 'plugin:__markers__:marginal',
+              name: '插件量比标注',
+              type: 'scatter' as const,
+              xAxisIndex: 1,
+              yAxisIndex: 3,
+              symbolSize: 10,
+              z: 7,
+              data: marginalPluginMarkers,
+            },
+          ]
+        : []),
       // 异动散点：快速放量（红色上三角）
       {
         name: '急放异动',
@@ -567,18 +815,6 @@ export function buildEnergyChartOption(dataset: EnergyChartDataset): EChartsCore
         z: 6,
         itemStyle: { color: '#2ea043', borderColor: '#ffffff', borderWidth: 1 },
         data: shrinkScatter,
-      },
-      // 异动散点：当日回踩到位（蓝色菱形）
-      {
-        name: '回踩到位',
-        type: 'scatter',
-        xAxisIndex: 1,
-        yAxisIndex: 3,
-        symbol: 'diamond',
-        symbolSize: 10,
-        z: 6,
-        itemStyle: { color: '#58a6ff', borderColor: '#ffffff', borderWidth: 1 },
-        data: pullbackScatter,
       },
     ],
   };

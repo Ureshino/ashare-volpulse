@@ -1,5 +1,4 @@
 import type { AlertDirection, AlertEventInput } from '../shared/types';
-import { getAlertDirectionLabel } from '../shared/alertDirection';
 import type { EnergyMetrics } from './energyEngine';
 
 /**
@@ -60,6 +59,8 @@ export interface AlertEvaluationInput {
   readonly degraded?: boolean;
   /** 单股覆写配置（可选） */
   readonly symbolOverride?: SymbolAlertOverride | null;
+  /** 可选：非默认基线口径文案（如「较近 5 日同期」或「基线回退：上一交易日」；默认上一交易日模式传 null/undefined 保持原格式） */
+  readonly baselineLabel?: string | null;
 }
 
 export type AlertSkipReason =
@@ -95,15 +96,21 @@ function stripUndefined<T extends object>(obj?: Partial<T> | null): Partial<T> {
 
 /**
  * 合并全局默认配置与单股覆写配置（自动忽略显式 undefined 字段，避免覆盖默认值）。
+ * 全局 enabled 作为总闸门：当全局关闭时，单股覆写不能反向开启告警。
  */
 export function resolveAlertConfig(
   globalConfig: Partial<AlertRuleConfig> = {},
   symbolOverride?: SymbolAlertOverride | null
 ): AlertRuleConfig {
-  return {
+  const mergedGlobal: AlertRuleConfig = {
     ...DEFAULT_ALERT_CONFIG,
     ...stripUndefined(globalConfig),
-    ...stripUndefined(symbolOverride),
+  };
+  const override = stripUndefined(symbolOverride);
+  return {
+    ...mergedGlobal,
+    ...override,
+    enabled: mergedGlobal.enabled && (override.enabled ?? true),
   };
 }
 
@@ -111,11 +118,13 @@ function formatAlertMessage(
   name: string,
   direction: AlertDirection,
   slope: number,
-  windowMultiple: number
+  windowMultiple: number,
+  baselineLabel?: string | null
 ): string {
-  const dirLabel = getAlertDirectionLabel(direction);
+  const dirLabel = direction === 'SURGE' ? '快速放量' : '快速缩量';
   const slopeSign = slope >= 0 ? '+' : '';
-  return `${name}${dirLabel}：斜率 ${slopeSign}${slope.toFixed(2)}%/分，区间量比 ${windowMultiple.toFixed(2)}x`;
+  const tag = baselineLabel ? `（${baselineLabel}）` : '';
+  return `${name}${dirLabel}${tag}：斜率 ${slopeSign}${slope.toFixed(2)}%/分，区间量比 ${windowMultiple.toFixed(2)}x`;
 }
 
 /**
@@ -130,7 +139,7 @@ export class AlertEngine {
   }
 
   updateGlobalConfig(nextConfig: Partial<AlertRuleConfig>): void {
-    this.globalConfig = resolveAlertConfig({ ...this.globalConfig, ...nextConfig });
+    this.globalConfig = resolveAlertConfig({ ...this.globalConfig, ...stripUndefined(nextConfig) });
   }
 
   getGlobalConfig(): AlertRuleConfig {
@@ -160,6 +169,11 @@ export class AlertEngine {
    * 评估当前标的能量指标是否触发快速放量 / 快速缩量告警。
    */
   evaluate(input: AlertEvaluationInput): AlertEvaluationResult {
+    // 全局总闸门前置校验：全局关闭时，无论单股开关如何一律抑制
+    if (!this.globalConfig.enabled) {
+      return { triggered: false, event: null, direction: null, skipReason: 'DISABLED' };
+    }
+
     const cfg = resolveAlertConfig(this.globalConfig, input.symbolOverride);
 
     if (!cfg.enabled) {
@@ -225,11 +239,14 @@ export class AlertEngine {
       name: input.name,
       tradeDate: input.tradeDate,
       minuteIndex: metrics.minuteIndex,
+      eventType: 'VOLUME_SLOPE',
       direction,
       slope,
       windowMultiple,
       cumRatio,
-      message: formatAlertMessage(input.name, direction, slope, windowMultiple),
+      ruleKey: null,
+      thresholdMeta: null,
+      message: formatAlertMessage(input.name, direction, slope, windowMultiple, input.baselineLabel),
       createdAt: input.timestampMs,
     };
 

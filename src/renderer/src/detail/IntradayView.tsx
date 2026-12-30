@@ -6,7 +6,7 @@ import {
   klinePeriodLabel,
   pickIntradayMaSeries,
 } from '../../../shared/kline';
-import type { CollectorStatus, SymbolEnergySnapshot } from '../../../shared/types';
+import type { CollectorStatus, SymbolEnergySnapshot, MarketDashboardState } from '../../../shared/types';
 import { isExchangeFundSymbol } from '../../../shared/constants';
 import { detectPriceVolumeDivergence, evaluateMultiPeriodResonance } from '../../../core/priceVolumeAnalysis';
 import { evaluateBollResearch } from '../../../core/bollStrategy';
@@ -56,6 +56,8 @@ export interface IntradayViewProps {
   displayName: string;
   /** 采集调度器运行态：自动刷新的节拍与开关都跟随它（与分时能量同一节拍） */
   status: CollectorStatus | null;
+  market?: MarketDashboardState | null;
+  onSymbolChange?: (symbol: string) => void;
 }
 
 interface KlineState {
@@ -73,7 +75,7 @@ function isKlineSymbol(symbol: string): boolean {
   return KLINE_SYMBOL_PATTERN.test(symbol);
 }
 
-export function IntradayView({ symbol, snapshot, displayName, status }: IntradayViewProps) {
+export function IntradayView({ symbol, snapshot, displayName, status, market, onSymbolChange }: IntradayViewProps) {
   const [mode, setMode] = useState<IntradayMode>('intraday');
   const [minutePeriod, setMinutePeriod] = useState<MinuteKlinePeriod>(DEFAULT_MINUTE_KLINE_PERIOD);
 
@@ -348,6 +350,11 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
 
   return (
     <div className="intraday-view">
+      <div className="symbol-pills intraday-line-symbol-pills">
+        <button type="button" className={`pill-btn ${symbol === 'MARKET_TOTAL' ? 'active' : ''}`} onClick={() => onSymbolChange?.('MARKET_TOTAL')}>沪深两市</button>
+        {(market?.indices ?? []).map((item) => <button type="button" key={item.symbol} className={`pill-btn ${symbol === item.symbol ? 'active' : ''}`} onClick={() => onSymbolChange?.(item.symbol)}>{item.name}</button>)}
+        {(market?.watchlist ?? []).map((item) => <button type="button" key={item.symbol} className={`pill-btn pill-stock ${symbol === item.symbol ? 'active' : ''}`} onClick={() => onSymbolChange?.(item.symbol)}>{item.name}</button>)}
+      </div>
       <section className="panel-card compact-card intraday-toolbar">
         <div className="intraday-controls">
           <div className="segmented-group" role="group" aria-label="图表模式">
@@ -501,7 +508,7 @@ export function IntradayView({ symbol, snapshot, displayName, status }: Intraday
           <strong>量价与多周期分析</strong>
           <span className="muted-mono">基于当前已加载 K 线</span>
         </div>
-        <div className="analysis-grid">
+        <div className="analysis-grid intraday-analysis-columns">
           <div>
             <span className="muted-mono">量价背离</span>
             <strong className={analysis.divergence.type === 'NONE' ? 'tone-flat' : analysis.divergence.type === 'UNAVAILABLE' ? 'tone-warn' : 'tone-warn'}>

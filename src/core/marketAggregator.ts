@@ -50,7 +50,7 @@ export interface AggregateSnapshotOptions {
 export interface SymbolMinuteBar {
   readonly minuteIndex: number;
   readonly cumTurnover: number;
-  readonly barTurnover?: number;
+  readonly barTurnover?: number | null;
 }
 
 export interface AggregatedMinuteBar {

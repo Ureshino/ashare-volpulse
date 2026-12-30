@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { AppDatabase } from '../../src/main/storage/database';
-import { WatchlistService } from '../../src/main/storage/watchlistService';
+import {
+  WatchlistService,
+  parseWatchlistAlertOverride,
+  parseWatchlistThresholdRules,
+} from '../../src/main/storage/watchlistService';
 
 const openDbs: AppDatabase[] = [];
 
@@ -106,5 +110,92 @@ describe('WatchlistService', () => {
       ['588170.SH', '科创半导体ETF华夏'],
       ['159915.SZ', '创业板ETF易方达'],
     ]);
+  });
+
+  it('sanitizes dirty, null, out-of-range, and unexposed fields in parseWatchlistAlertOverride', () => {
+    const dirtyJson = JSON.stringify({
+      enabled: true, // 不允许覆盖 item.alertEnabled
+      coldStartMinutes: 0, // 未开放字段，必须丢弃防止绕过冷启动保护
+      slopeWindow: 7, // 非法窗口（仅支持 3/5/10），必须忽略
+      surgeSlopeThreshold: null, // null 绝不能传入引擎（防止 slope >= null 误报）
+      surgeMultipleThreshold: 999, // 越界值钳制至 20
+      shrinkSlopeThreshold: 'bad-type', // 非法类型忽略
+      shrinkMultipleThreshold: 0.01, // 越界值钳制至 0.05
+      matchMode: 'INVALID', // 非法枚举忽略
+      cooldownMinutes: -5, // 越界值钳制至 1
+    });
+
+    const parsed = parseWatchlistAlertOverride({
+      alertEnabled: false,
+      customThresholdsJson: dirtyJson,
+    });
+
+    expect(parsed).toEqual({
+      enabled: false,
+      surgeMultipleThreshold: 20,
+      shrinkMultipleThreshold: 0.05,
+      cooldownMinutes: 1,
+    });
+    expect('surgeSlopeThreshold' in parsed).toBe(false);
+    expect('coldStartMinutes' in parsed).toBe(false);
+    expect('slopeWindow' in parsed).toBe(false);
+
+    // 畸形 JSON 或数组 JSON 安全回退仅保留单股开关
+    expect(
+      parseWatchlistAlertOverride({ alertEnabled: true, customThresholdsJson: '{broken' })
+    ).toEqual({ enabled: true });
+    expect(
+      parseWatchlistAlertOverride({ alertEnabled: true, customThresholdsJson: '[1,2,3]' })
+    ).toEqual({ enabled: true });
+  });
+
+  it('persists 4-decimal price and changePct thresholds while keeping AlertEngine SymbolAlertOverride unpolluted', () => {
+    const db = createMemoryDb();
+    const service = new WatchlistService(db);
+    service.add({ symbol: '588170.SH', name: '科创半导体ETF' });
+
+    const rows = service.update({
+      symbol: '588170.SH',
+      customThresholds: {
+        slopeWindow: 3,
+        surgeSlopeThreshold: 2.5,
+        priceAbove: 3.856,
+        priceBelow: 0.6225,
+        changePctAbove: 4.5,
+        changePctBelow: -3.2,
+      },
+    });
+    const etf = rows.find((r) => r.symbol === '588170.SH')!;
+
+    // AlertEngine 急缩放覆写绝不包含 priceAbove/priceBelow/changePctAbove/changePctBelow
+    const slopeOverride = parseWatchlistAlertOverride(etf);
+    expect(slopeOverride).toEqual({
+      enabled: true,
+      slopeWindow: 3,
+      surgeSlopeThreshold: 2.5,
+    });
+    expect('priceAbove' in slopeOverride).toBe(false);
+    expect('changePctAbove' in slopeOverride).toBe(false);
+
+    // 阈值规则解析保留最多 4 位小数（兼容 ETF 3 位小数）
+    const thresholdRules = parseWatchlistThresholdRules(etf);
+    expect(thresholdRules).toEqual({
+      priceAbove: 3.856,
+      priceBelow: 0.6225,
+      changePctAbove: 4.5,
+      changePctBelow: -3.2,
+    });
+
+    // 非法价格（0 / 负数）与非法涨跌幅被清洗忽略，不写入无效规则
+    const cleanedRows = service.update({
+      symbol: '588170.SH',
+      customThresholds: {
+        priceAbove: 0,
+        priceBelow: -1.2,
+        changePctAbove: -5,
+        changePctBelow: 3,
+      },
+    });
+    expect(cleanedRows.find((r) => r.symbol === '588170.SH')?.customThresholdsJson).toBeNull();
   });
 });

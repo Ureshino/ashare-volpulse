@@ -1,14 +1,116 @@
-import type { CoreIndexSymbol, IndexScopeBadge, OptionalIndexSymbol } from './constants';
+import type {
+  CybScopeGroup,
+} from '../core/baselineEngine';
+import type {
+  CoreIndexSymbol,
+  IndexScopeBadge,
+  ManagedDisplayIndexSymbol,
+  OptionalIndexSymbol,
+  ReplaySpeedMultiplier,
+} from './constants';
+import type { PluginAlertMeta, ReplayPluginSessionState } from './pluginTypes';
 
 /**
  * 前后端共享数据类型与 SQLite 持久化行契约
  */
 
-export type AlertDirection = 'SURGE' | 'SHRINK' | 'PULLBACK';
+export type AlertDirection = 'SURGE' | 'SHRINK';
 
-export type ProviderId = 'tencent' | 'sina' | 'eastmoney' | 'hithink';
+/** 阈值提醒规则细分类型 */
+export type ThresholdAlertRuleType =
+  | 'MARKET_MILESTONE'
+  | 'MARKET_PREDICT_ABOVE'
+  | 'MARKET_PREDICT_BELOW'
+  | 'PRICE_ABOVE'
+  | 'PRICE_BELOW'
+  | 'CHANGE_PCT_ABOVE'
+  | 'CHANGE_PCT_BELOW';
 
-export type CalendarSource = 'sqlite_cache' | 'hithink' | 'inferred_degraded';
+/** 多态告警事件类型：急放/急缩（VOLUME_SLOPE）、各类阈值提醒与插件信号（PLUGIN_SIGNAL） */
+export type AlertEventType = 'VOLUME_SLOPE' | ThresholdAlertRuleType | 'PLUGIN_SIGNAL';
+
+/** 阈值提醒视觉方向（up=暖红/琥珀高亮，down=绿色高亮） */
+export type ThresholdAlertTone = 'up' | 'down';
+
+/** 阈值提醒结构化元信息（序列化存入 alert_events.threshold_meta_json） */
+export interface ThresholdAlertMeta {
+  ruleType: ThresholdAlertRuleType;
+  /** 设定阈值（金额统一人民币元、价格为元/点、涨跌幅为百分比数值如 3.5 / -3.5） */
+  thresholdValue: number;
+  /** 触发时刻的实际观测值（单位同 thresholdValue） */
+  actualValue: number;
+  unit: 'CNY' | 'PRICE' | 'PCT';
+  tone: ThresholdAlertTone;
+}
+
+/** 两市总成交额阈值提醒规则（界面亿元输入、内部换算人民币元比较） */
+export interface MarketThresholdRules {
+  /** 累计成交额里程碑档位（亿元，自动去重升序，最多 20 档，单档 (0, 1_000_000]） */
+  turnoverMilestonesYi: number[];
+  /** 全天预测成交额高于 X 亿（留空/null 表示不启用） */
+  predictedAboveYi: number | null;
+  /** 全天预测成交额低于 Y 亿（留空/null 表示不启用） */
+  predictedBelowYi: number | null;
+}
+
+/** 单标的（受管指数 / 自选股）价格与涨跌幅阈值提醒规则 */
+export interface SymbolThresholdRules {
+  /** 价格上破（元/点，保留最多 4 位小数） */
+  priceAbove?: number;
+  /** 价格下破（元/点，保留最多 4 位小数） */
+  priceBelow?: number;
+  /** 涨幅达到 +X%（正数，(0, 100]） */
+  changePctAbove?: number;
+  /** 跌幅达到 -Y%（负数，[-100, 0)） */
+  changePctBelow?: number;
+}
+
+/** 受管指数独立阈值提醒规则（存储在 MonitorConfig.indexThresholds） */
+export interface ManagedIndexThresholdRule extends SymbolThresholdRules {
+  /** 单指数阈值提醒开关（缺省为 true；留空所有阈值时等价停用） */
+  enabled?: boolean;
+}
+
+export type ManagedIndexThresholdMap = Partial<
+  Record<ManagedDisplayIndexSymbol, ManagedIndexThresholdRule>
+>;
+
+export type ProviderId = 'tencent' | 'sina' | 'eastmoney' | 'hithink' | 'custom';
+
+export type CalendarSource = 'sqlite_cache' | 'custom' | 'hithink' | 'inferred_degraded';
+
+/** 自定义 HTTP 数据源能力声明 */
+export interface CustomProviderCapabilities {
+  snapshots: boolean;
+  intraday: boolean;
+  calendar: boolean;
+  search: boolean;
+}
+
+/** 自定义 HTTP 数据源持久化配置（不含任何凭据明文） */
+export interface CustomHttpProviderConfig {
+  enabled: boolean;
+  displayName: string;
+  baseUrl: string;
+  timeoutMs: number;
+  capabilities: CustomProviderCapabilities;
+  cybScopeGroup: CybScopeGroup;
+}
+
+/** 脱敏后的自定义 HTTP 数据源认证令牌状态（严禁包含明文或片段） */
+export interface CustomProviderTokenStatus {
+  configured: boolean;
+  encryptionAvailable: boolean;
+}
+
+/** 自定义 HTTP 数据源连接测试请求入参（支持草稿参数即时探测） */
+export interface CustomProviderTestInput {
+  baseUrl: string;
+  timeoutMs?: number;
+  /** 仅用于本次测试的临时输入令牌（留空且 useStoredToken=true 时复用已加密保存的令牌） */
+  token?: string | null;
+  useStoredToken?: boolean;
+}
 
 export type CollectorMode = 'LIVE' | 'REPLAY' | 'IDLE';
 
@@ -23,30 +125,32 @@ export type MarketPhaseType =
   | 'CLOSED_DAY';
 
 export type VolumeStateType = 'EXPANDING' | 'FLAT' | 'SHRINKING' | 'UNAVAILABLE';
-export type AlertEventType = 'VOLUME_SLOPE' | 'FUSION_BUY' | 'FUSION_SELL';
-export type FusionStrategyPreset = 'high_avg_ref' | 'same_freq';
-export type FusionMarketFilterMode = 'proj_rising' | 'not_shrinking_hard' | 'none';
-export type FusionOvernightGate = 'always' | 'above_vwap';
-export type FusionExitReason = 'STOP_LOSS' | 'ACT15_T2_VWAP_BREAK' | 'ACT15_T1_NO_NEW_HIGH' | 'ACT15_T3_VOL_STALL' | 'NEXT_DAY_FORCE_T1' | 'EOD_FORCE_T0' | 'EOD_GATE_EXIT';
-export interface FusionStrategyConfig {
-  enabled: boolean; popupWindowEnabled: boolean; preset: FusionStrategyPreset;
-  etfW: number; etfShrinkL: number; etfShrinkTh: number; etfExpandTh: number; etfTurnDelta: number; etfSpikeCap: number;
-  mktFilterMode: FusionMarketFilterMode; mktFilterTh: number; vwapProx: number; maxVwapDist: number; antiKnife: boolean;
-  sessionStartBar: number; sessionEndBar: number; rl2: boolean; rl2Band: number; rl2Shrink: number;
-  maxEntriesPerDay: number; d1Grace: number; d2Grace: number; vwapBuf: number; vwapConfirm: number; tWait: number;
-  pbPct: number; nearHighPct: number; brkEps: number; shrinkExitThresh: number; enableR1D2: boolean; r1D2Slope: number;
-  feeRate?: number; stopLoss: number; maxHoldDays: number; overnightGate: FusionOvernightGate; enforceLimits: boolean;
+
+export type VolumePriceQuadrantType =
+  | 'EXPANDING_UP'
+  | 'EXPANDING_DOWN'
+  | 'SHRINKING_UP'
+  | 'SHRINKING_DOWN';
+
+/** 能量对比基线模式：上一交易日（默认）或近 5 日同期均值 */
+export type BaselineMode = 'prev_day' | 'avg_5d';
+
+/** 独立对比基线分钟点（仅承载成交额均值序列，绝不覆盖 prevSeries 中的昨日真实价格） */
+export interface BaselineBarPoint {
+  minuteIndex: number;
+  cumTurnover: number;
+  barTurnover: number | null;
 }
-export interface FusionAlertMeta { action: 'BUY' | 'SELL'; preset: FusionStrategyPreset; triggerPrice: number; vwap: number | null; etfRoll5: number | null; mktProjJumpYi5: number | null; spreadPct?: number | null; exitReason: FusionExitReason | null; entryPrice: number | null; unrealizedPct?: number | null; stopLossPrice: number | null; limitBlocked: boolean; ruleSummary: string; invalidation: string; }
-export interface FusionSymbolLiveState { enabled: boolean; inPosition: boolean; entryDate: string | null; entryPrice: number | null; holdTradingDays: number; unrealizedPct: number | null; stopLossPrice: number | null; vwap: number | null; etfRoll5: number | null; entriesToday: number; lastSignalAction: 'BUY' | 'SELL' | null; lastSignalReason: string | null; pendingExitReason: FusionExitReason | null; statusHint: string; }
-export interface FusionPositionRow {
-  symbol: string; name: string; status: 'OPEN' | 'CLOSED'; entryDate: string | null; entryMinuteIndex: number | null; entryPrice: number | null;
-  entryDayMaxPrice: number | null; holdTradingDays: number; lastEvalDate: string | null; lastEvalMinuteIndex: number | null;
-  refHigh: number | null; seenPullback: boolean; troughSinceHigh: number | null; inSurge: boolean; surgeStartMinuteIndex: number | null;
-  surgeMaxPrice: number | null; surgeVolSum: number; surgeVolCount: number; seenAboveVwap: boolean; belowVwapCount: number;
-  pendingExitReason: FusionExitReason | null; entriesTodayDate: string | null; entriesTodayCount: number; updatedAt: number; source?: 'MANUAL' | 'AUTO';
+
+/** 标的/两市当前实际生效对比基线元信息 */
+export interface BaselineMeta {
+  requestedMode: BaselineMode;
+  effectiveMode: BaselineMode;
+  targetDays: number;
+  sampleDays: number;
+  fallbackToPrevDay: boolean;
+  sampleDates: readonly string[];
 }
-export interface FusionTradeRow { id: number; symbol: string; name: string; action: 'BUY' | 'SELL'; tradeDate: string; minuteIndex: number | null; price: number; quantity: number; fee: number; pnl: number | null; reason: string; createdAt: number; }
 
 /** 标准化单标的实时快照（金额统一为人民币元，成交量统一为股） */
 export interface QuoteSnapshot {
@@ -102,6 +206,14 @@ export interface ProviderHealthStatus {
   error: string | null;
 }
 
+/** 自定义 HTTP 数据源 /v1/health 探测详情 */
+export interface CustomProviderHealthDetail extends ProviderHealthStatus {
+  protocolVersion: string | null;
+  serverName: string | null;
+  capabilities: CustomProviderCapabilities | null;
+  cybScopeGroup: CybScopeGroup | null;
+}
+
 /** 能量计算指标快照（与 src/core/energyEngine.ts EnergyMetrics 结构同构） */
 export interface SymbolEnergyMetricsView {
   minuteIndex: number;
@@ -133,6 +245,12 @@ export interface SymbolEnergySnapshot {
   prevFullDayTurnover: number | null;
   todaySeries: IntradayBarRow[];
   prevSeries: IntradayBarRow[];
+  /** 当前生效均值基线分钟序列（仅当 effectiveMode='avg_5d' 时有值，严禁覆盖 prevSeries 价格语义） */
+  baselineSeries?: BaselineBarPoint[] | null;
+  /** 当前生效均值基线的 09:25 竞价锚点（任一样本日缺竞价时为 null） */
+  baselineAuctionTurnover?: number | null;
+  /** 当前对比基线元信息（缺省等价于默认 prev_day） */
+  baselineMeta?: BaselineMeta | null;
   degraded: boolean;
   degradedReason: string | null;
 }
@@ -159,13 +277,17 @@ export interface MarketTotalState {
   metrics: SymbolEnergyMetricsView | null;
   todaySeries: MarketTotalBarPoint[];
   prevSeries: MarketTotalBarPoint[];
+  /** 当前生效均值基线分钟序列（仅当 effectiveMode='avg_5d' 时有值） */
+  baselineSeries?: BaselineBarPoint[] | null;
+  /** 当前生效均值基线的 09:25 竞价锚点（任一样本日缺竞价时为 null） */
+  baselineAuctionTurnover?: number | null;
+  /** 当前对比基线元信息（缺省等价于默认 prev_day） */
+  baselineMeta?: BaselineMeta | null;
   /** 上证指数点位参考（用于当上证指数卡片被隐藏时，沪深两市分时图右轴仍可叠加「上证点位」） */
   shReference?: {
     todaySeries: IntradayBarRow[];
     minuteIndex: number | null;
     livePrice: number | null;
-    /** 上证指数昨收点位（上一个交易日的收盘价），用于分时图 tooltip 的当日涨跌幅；缺失为 null，绝不补零 */
-    prevClose: number | null;
   } | null;
   degraded: boolean;
   degradedReason: string | null;
@@ -202,6 +324,10 @@ export interface CollectorStatus {
   stale: boolean;
   degraded: boolean;
   degradedReasons: string[];
+  /** 当前配置的全局对比基线模式（缺省等价于 prev_day） */
+  baselineMode?: BaselineMode;
+  /** 自定义 HTTP 数据源简称（启用时传递，用于 HUD 与详情页状态条展示，不含 URL/Token） */
+  customProviderDisplayName?: string | null;
   /** 仅在 --replay 全天回放模式下存在 */
   replay?: ReplayStatusInfo | null;
 }
@@ -239,7 +365,8 @@ export interface IntradayBarRow {
   price: number;
   cumVolume: number;
   cumTurnover: number;
-  barTurnover: number;
+  /** 单分钟净增量成交额；跨缺口或首分钟缺失竞价锚点无法确定时为 null，绝不补零或伪造 */
+  barTurnover: number | null;
   source: string;
 }
 
@@ -261,22 +388,31 @@ export interface WatchlistItemRow {
   customThresholdsJson: string | null;
 }
 
-/** alert_events 表记录（写入时不含 id，读取时包含自增 id） */
+/** alert_events 表记录（写入时不含 id，读取时包含自增 id；支持多态急缩放、阈值提醒与插件信号事件） */
 export interface AlertEventInput {
   symbol: string;
   name: string;
   tradeDate: string;
+  /** 连续交易分钟索引 0..239；-1 专用于 09:25 集合竞价插件信号 */
   minuteIndex: number;
-  direction: AlertDirection;
-  slope: number;
-  windowMultiple: number;
-  cumRatio: number;
+  /** 事件类型（缺省视为 VOLUME_SLOPE，以兼容历史构造方） */
+  eventType?: AlertEventType;
+  /** 仅急放/急缩事件具备方向；阈值提醒与插件信号事件为 null */
+  direction: AlertDirection | null;
+  /** 仅急放/急缩事件具备斜率；阈值提醒与插件信号事件为 null */
+  slope: number | null;
+  /** 仅急放/急缩事件具备区间倍数；阈值提醒与插件信号事件为 null */
+  windowMultiple: number | null;
+  /** 仅急放/急缩事件具备累计同比；阈值提醒与插件信号事件为 null */
+  cumRatio: number | null;
+  /** 阈值提醒或插件信号的确定性规则键（插件信号格式 PLUGIN:<pluginId>:<symbol>:<signalKey>）；急缩放事件为 null */
+  ruleKey?: string | null;
+  /** 阈值提醒结构化元信息；非阈值事件为 null */
+  thresholdMeta?: ThresholdAlertMeta | null;
+  /** 插件信号结构化元信息（序列化存入 alert_events.plugin_meta_json）；非插件事件为 null */
+  pluginMeta?: PluginAlertMeta | null;
   message: string;
   createdAt: number;
-  /** 事件类型。缺省表示传统量能告警，Fusion 事件使用独立元数据。 */
-  eventType?: AlertEventType;
-  fusionMeta?: FusionAlertMeta | null;
-  ruleKey?: string | null;
 }
 
 export interface AlertEventRow extends AlertEventInput {
@@ -308,16 +444,27 @@ export interface WindowSize {
 }
 
 /** 详情浮层页签 */
-export type DetailTab = 'chart' | 'intraday' | 'fusion' | 'watchlist' | 'alerts' | 'settings';
+export type DetailTab = 'chart' | 'intradayLine' | 'replay' | 'watchlist' | 'alerts' | 'settings';
 
 /** 打开详情浮层的可选参数 */
 export interface OpenDetailOptions {
   symbol?: string;
   tab?: DetailTab;
+  /** 是否在打开设置页后立即弹出全量卸载清理二次确认框 */
+  openCleanupConfirm?: boolean;
 }
 
 /** 悬浮窗展示模式 */
 export type HudMode = 'standard' | 'minimal';
+
+/** 窗口内快捷键触发的界面缩放动作 */
+export type UiZoomShortcutAction = 'in' | 'out' | 'reset';
+
+/** 快捷键缩放后向当前聚焦窗口推送的轻提示载荷 */
+export interface UiZoomToastPayload {
+  zoomFactor: number;
+  action: UiZoomShortcutAction;
+}
 
 /** 持久化在 app_settings 中的桌面外壳设置 */
 export interface DesktopShellSettings {
@@ -325,6 +472,8 @@ export interface DesktopShellSettings {
   /** 标准模式下用户自定义的 HUD 宽高（像素）；极简模式不读取也不覆盖该值 */
   hudSize: WindowSize | null;
   hudOpacity: number;
+  /** 全局界面缩放因子（0.85–1.50，步进 0.05，默认 1.0） */
+  uiZoomFactor: number;
   alwaysOnTop: boolean;
   muted: boolean;
   bossKey: string;
@@ -364,6 +513,8 @@ export interface DesktopShellState {
   activeDetailTab: DetailTab;
   /** 每次主进程主动打开/导航详情浮层时递增，避免普通设置同步覆盖用户当前页签 */
   detailFocusSeq: number;
+  /** 每次托盘右键触发「卸载清理…」时递增，驱动设置页弹出二次确认弹窗 */
+  cleanupPromptSeq: number;
   isDev: boolean;
 }
 
@@ -375,6 +526,8 @@ export type AlertMatchModeType = 'AND' | 'OR';
 export interface MonitorConfig {
   /** 盘中快照轮询周期（3–15 秒） */
   pollingIntervalSec: number;
+  /** 能量对比基线模式（默认 prev_day：上一交易日；可选 avg_5d：近 5 日同期均值） */
+  baselineMode: BaselineMode;
   /** 放量判定阈值（百分比，如 5 表示 +5%） */
   expandThresholdPct: number;
   /** 缩量判定阈值（百分比，如 -5 表示 -5%） */
@@ -399,11 +552,14 @@ export interface MonitorConfig {
   enabledCoreIndices: CoreIndexSymbol[];
   /** 设置中开启展示的可选扩展指数（上证50 / 沪深300 / 中证1000 / 科创50），默认为空（全部关闭） */
   enabledOptionalIndices: OptionalIndexSymbol[];
-  fusionStrategy?: FusionStrategyConfig;
+  /** 两市总成交额里程碑与全天预测阈值提醒规则（不纳入复盘回放参数） */
+  marketThresholds?: MarketThresholdRules;
+  /** 受管核心/可选扩展指数的价格与涨跌幅阈值提醒规则（不纳入复盘回放参数） */
+  indexThresholds?: ManagedIndexThresholdMap;
 }
 
 /** 单只自选股自定义告警阈值覆写（序列化存入 watchlist.custom_thresholds_json） */
-export interface WatchlistThresholdOverride {
+export interface WatchlistThresholdOverride extends SymbolThresholdRules {
   slopeWindow?: SlopeWindowOption;
   surgeSlopeThreshold?: number;
   surgeMultipleThreshold?: number;
@@ -458,6 +614,165 @@ export interface BootstrapState {
   secretStatus: SecretStatus;
 }
 
-export type FusionManualAction =
-  | { kind: 'buy'; symbol: string; price: number }
-  | { kind: 'close'; symbol: string; version: number };
+/** 本地已录制可回放交易日摘要 */
+export interface ReplayAvailableDateInfo {
+  tradeDate: string;
+  prevTradeDate: string | null;
+  hasPrevBaseline: boolean;
+  shBarCount: number;
+  szBarCount: number;
+}
+
+/** 独立回放控制台可调临时参数（默认继承当前实盘 MonitorConfig） */
+export type ReplayMonitorParams = Pick<
+  MonitorConfig,
+  | 'baselineMode'
+  | 'expandThresholdPct'
+  | 'shrinkThresholdPct'
+  | 'slopeWindow'
+  | 'alertsEnabled'
+  | 'surgeSlopeThreshold'
+  | 'surgeMultipleThreshold'
+  | 'shrinkSlopeThreshold'
+  | 'shrinkMultipleThreshold'
+  | 'matchMode'
+  | 'cooldownMinutes'
+>;
+
+export type ReplayTriggerReason = 'init' | 'load' | 'play' | 'seek' | 'step' | 'recompute';
+
+/** 独立复盘回放控制台会话态（与实盘运行态完全隔离） */
+export interface ReplaySessionState {
+  availableDates: ReplayAvailableDateInfo[];
+  tradeDate: string | null;
+  prevTradeDate: string | null;
+  stepIndex: number;
+  totalSteps: number;
+  currentTimeLabel: string;
+  playing: boolean;
+  speed: ReplaySpeedMultiplier;
+  stepIntervalMs: number;
+  finished: boolean;
+  triggerReason: ReplayTriggerReason;
+  params: ReplayMonitorParams;
+  isCustomParams: boolean;
+  marketState: MarketDashboardState | null;
+  /** 截至当前 stepIndex 的已触发回放告警（按时间倒序） */
+  alerts: AlertDispatchPayload[];
+  /** 仅动态播放单步推进新触发的告警（load/seek/step/recompute 时为空，防误发声） */
+  newlyTriggeredAlerts: AlertDispatchPayload[];
+  /** 当前交易日全天（0..240）累计触发回放告警总数 */
+  totalDayAlertCount: number;
+  /** 各标的截至当前 stepIndex 的已触发告警数映射 */
+  alertCountBySymbol: Record<string, number>;
+  /** 独立复盘回放插件状态（缺省或未启用插件时可为 null） */
+  replayPlugins?: ReplayPluginSessionState | null;
+  error: string | null;
+}
+
+/** 将回放临时参数应用为实盘配置后的聚合返回 */
+export interface ReplayApplyParamsResult {
+  replayState: ReplaySessionState;
+  monitorConfig: MonitorConfig;
+}
+
+export type UninstallCleanupCategory =
+  | 'shortcut'
+  | 'registry'
+  | 'autoLaunch'
+  | 'database'
+  | 'userData';
+
+/** 单条待清理目标摘要（用于二次确认弹窗展示） */
+export interface UninstallCleanupItem {
+  category: UninstallCleanupCategory;
+  label: string;
+  target: string;
+  exists: boolean;
+}
+
+/** 全量卸载清理实时预检清单 */
+export interface UninstallCleanupPreview {
+  platform: NodeJS.Platform;
+  isDev: boolean;
+  userDataDir: string;
+  items: UninstallCleanupItem[];
+  protectedNotes: string[];
+}
+
+/** 全量卸载清理执行结果 */
+export interface UninstallCleanupResult {
+  ok: boolean;
+  willQuit: boolean;
+  /** 是否已进入不可逆关库阶段（若为 true 且失败，界面仅允许重试或退出，不回到受损界面） */
+  irreversible: boolean;
+  removedTargets: string[];
+  scheduledDeferredUserDataCleanup: boolean;
+  errors: string[];
+}
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'paused'
+  | 'verifying'
+  | 'ready'
+  | 'extracting'
+  | 'installing'
+  | 'error';
+
+export type UpdatePlatformStrategy = 'win-auto-replace' | 'mac-dmg-open' | 'unsupported';
+
+/** 匹配到的当前平台/架构安装包信息 */
+export interface UpdateAssetInfo {
+  name: string;
+  downloadUrl: string;
+  size: number;
+  sha256: string | null;
+  sha256SumsUrl: string | null;
+}
+
+/** GitHub Release 新版本元信息 */
+export interface ReleaseUpdateInfo {
+  version: string;
+  tagName: string;
+  name: string;
+  body: string;
+  publishedAt: string | null;
+  htmlUrl: string;
+  asset: UpdateAssetInfo | null;
+}
+
+/** 断点续传下载进度 */
+export interface UpdateDownloadProgress {
+  receivedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  bytesPerSecond: number;
+  resumedFromBytes: number;
+}
+
+/** 应用更新全局运行态（主进程同步给渲染进程） */
+export interface UpdateState {
+  currentVersion: string;
+  platform: NodeJS.Platform;
+  arch: string;
+  isDev: boolean;
+  strategy: UpdatePlatformStrategy;
+  autoCheckOnStartup: boolean;
+  phase: UpdatePhase;
+  hasUpdate: boolean;
+  release: ReleaseUpdateInfo | null;
+  progress: UpdateDownloadProgress | null;
+  downloadedFilePath: string | null;
+  lastCheckedAt: number | null;
+  error: string | null;
+  canInstall: boolean;
+  installBlockedReason: string | null;
+  macInstallGuidance: string | null;
+  /** 上一次 Windows 退出替换若失败并回滚，下次启动读取展示 */
+  lastApplyFailureMessage: string | null;
+}

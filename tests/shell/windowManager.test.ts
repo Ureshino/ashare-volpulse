@@ -17,12 +17,18 @@ interface MockBrowserWindowInstance {
   resizable: boolean;
   resizeSequence: string[];
   visible: boolean;
+  minimized: boolean;
+  skipTaskbar: boolean;
   destroyed: boolean;
   opacity: number;
+  zoomFactor: number;
+  zoomCalls: number[];
+  visualZoomLimits: [number, number] | null;
   alwaysOnTop: boolean;
   showCalls: number;
   hideCalls: number;
   focusCalls: number;
+  restoreCalls: number;
   sentMessages: Array<{ channel: string; payload: unknown }>;
   emitWindowEvent: (event: string, ...args: unknown[]) => void;
   emitWebContentsEvent: (event: string, ...args: unknown[]) => void;
@@ -81,12 +87,18 @@ vi.mock('electron', () => ({
       resizable: opts.resizable !== false,
       resizeSequence: [],
       visible: Boolean(opts.show),
+      minimized: false,
+      skipTaskbar: Boolean(opts.skipTaskbar),
       destroyed: false,
       opacity: 1,
+      zoomFactor: 1,
+      zoomCalls: [],
+      visualZoomLimits: null,
       alwaysOnTop: Boolean(opts.alwaysOnTop),
       showCalls: 0,
       hideCalls: 0,
       focusCalls: 0,
+      restoreCalls: 0,
       sentMessages: [],
       emitWindowEvent: (event, ...args) => emit(winListeners, event, args),
       emitWebContentsEvent: (event, ...args) => emit(wcListeners, event, args),
@@ -98,6 +110,13 @@ vi.mock('electron', () => ({
         send: (channel: string, payload: unknown) => {
           instance.sentMessages.push({ channel, payload });
         },
+        setZoomFactor: vi.fn((factor: number) => {
+          instance.zoomFactor = factor;
+          instance.zoomCalls.push(factor);
+        }),
+        setVisualZoomLevelLimits: vi.fn(async (min: number, max: number) => {
+          instance.visualZoomLimits = [min, max];
+        }),
         isDestroyed: () => instance.destroyed,
       },
       on: (event: string, cb: (...args: unknown[]) => void) => addListener(winListeners, event, cb),
@@ -120,7 +139,10 @@ vi.mock('electron', () => ({
       setAlwaysOnTop: vi.fn((flag: boolean) => {
         instance.alwaysOnTop = flag;
       }),
-      getBounds: () => ({ ...instance.bounds }),
+      getBounds: () =>
+        instance.minimized
+          ? { x: -32000, y: -32000, width: 160, height: 28 }
+          : { ...instance.bounds },
       setResizable: vi.fn((flag: boolean) => {
         instance.resizable = flag;
         instance.resizeSequence.push(`resizable:${flag}`);
@@ -157,6 +179,14 @@ vi.mock('electron', () => ({
       focus: vi.fn(() => {
         instance.focusCalls += 1;
       }),
+      isMinimized: () => instance.minimized,
+      restore: vi.fn(() => {
+        instance.minimized = false;
+        instance.restoreCalls += 1;
+      }),
+      setSkipTaskbar: vi.fn((skip: boolean) => {
+        instance.skipTaskbar = skip;
+      }),
       isVisible: () => instance.visible,
       isDestroyed: () => instance.destroyed,
       destroy: vi.fn(() => {
@@ -171,7 +201,7 @@ vi.mock('electron', () => ({
   }),
 }));
 
-import { WindowManager } from '../../src/main/windows/windowManager';
+import { WindowManager, resolveZoomShortcutAction } from '../../src/main/windows/windowManager';
 import {
   HUD_DEFAULT_HEIGHT,
   HUD_DEFAULT_WIDTH,
@@ -189,6 +219,7 @@ function makeSettings(overrides?: Partial<DesktopShellSettings>): DesktopShellSe
     hudPosition: null,
     hudSize: null,
     hudOpacity: 0.85,
+    uiZoomFactor: 1,
     alwaysOnTop: true,
     muted: false,
     bossKey: 'Alt+Shift+A',
@@ -440,11 +471,12 @@ describe('WindowManager', () => {
       width: HUD_DEFAULT_WIDTH,
       height: HUD_DEFAULT_HEIGHT,
     });
+    // 先放宽 maxSize → 一次性按右贴边锚点 setBounds → 再收紧 minSize，避免单帧跳动
     expect(hud.resizeSequence).toEqual([
       'resizable:true',
       `maxSize:${HUD_MAX_WIDTH}x${HUD_MAX_HEIGHT}`,
-      `minSize:${HUD_MIN_WIDTH}x${HUD_MIN_HEIGHT}`,
       `bounds:${HUD_DEFAULT_WIDTH}x${HUD_DEFAULT_HEIGHT}`,
+      `minSize:${HUD_MIN_WIDTH}x${HUD_MIN_HEIGHT}`,
     ]);
   });
 
@@ -523,5 +555,302 @@ describe('WindowManager', () => {
       width: 480,
       height: 620,
     });
+  });
+
+  it('sends targeted detail IPC only to detailWindow and notifies onDetailHidden when detail is hidden', () => {
+    const onDetailHidden = vi.fn();
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings(),
+      onHudPositionCommitted: vi.fn(),
+      onStateChanged: vi.fn(),
+      onDetailHidden,
+    });
+
+    wm.createHudWindow();
+    const hud = mockWindows[0];
+
+    // 详情未创建时 sendToDetail 静默跳过，不发送给 HUD
+    wm.sendToDetail('replay:state-updated', { stepIndex: 1 });
+    expect(hud.sentMessages).toHaveLength(0);
+
+    wm.openDetail({ tab: 'replay' });
+    const detail = mockWindows[1];
+    detail.emitWindowEvent('ready-to-show');
+
+    wm.sendToDetail('replay:state-updated', { stepIndex: 240 });
+    expect(detail.sentMessages).toContainEqual({
+      channel: 'replay:state-updated',
+      payload: { stepIndex: 240 },
+    });
+    expect(hud.sentMessages).toHaveLength(0);
+
+    wm.hideDetail();
+    expect(onDetailHidden).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows detail window in Windows taskbar while visible, hides from taskbar on hide/boss-key, and restores minimized detail window', () => {
+    const wmWin = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings(),
+      platform: 'win32',
+      detailWindowIcon: 'D:\\assets\\icons\\icon.ico',
+      onHudPositionCommitted: vi.fn(),
+      onStateChanged: vi.fn(),
+    });
+
+    wmWin.createHudWindow();
+    const hud = mockWindows[0];
+    expect(hud.opts.skipTaskbar).toBe(true);
+    hud.emitWindowEvent('ready-to-show');
+
+    wmWin.openDetail({ tab: 'settings' });
+    const detail = mockWindows[1];
+    expect(detail.opts.skipTaskbar).toBe(false);
+    expect(detail.opts.minimizable).toBe(true);
+    expect(detail.opts.icon).toBe('D:\\assets\\icons\\icon.ico');
+
+    detail.emitWindowEvent('ready-to-show');
+    expect(detail.visible).toBe(true);
+    expect(detail.skipTaskbar).toBe(false);
+
+    // 模拟用户通过任务栏最小化后，getBounds 变为 Windows 最小化哨兵值 (-32000,-32000,160x28)
+    const normalBounds = { ...detail.bounds };
+    detail.minimized = true;
+    // 最小化态调用 toggleDetail 应还原并聚焦（而非隐藏）
+    wmWin.toggleDetail();
+    expect(detail.restoreCalls).toBe(1);
+    expect(detail.minimized).toBe(false);
+    expect(detail.bounds).toEqual(normalBounds);
+
+    // 最小化后再按老板键隐藏并恢复：必须先 restore 再校 bounds，绝不可被 160x28 污染尺寸
+    detail.minimized = true;
+    wmWin.toggleBossKeyVisibility();
+    expect(detail.visible).toBe(false);
+    expect(detail.skipTaskbar).toBe(true);
+
+    wmWin.toggleBossKeyVisibility();
+    expect(detail.restoreCalls).toBe(2);
+    expect(detail.minimized).toBe(false);
+    expect(detail.visible).toBe(true);
+    expect(detail.skipTaskbar).toBe(false);
+    expect(detail.bounds).toEqual(normalBounds);
+
+    // 托盘打开卸载清理确认并开启模态框后：若被托盘收起再展开，Esc 抑制仍保持有效，按 Esc 不误关详情窗
+    wmWin.openDetail({ tab: 'settings', openCleanupConfirm: true });
+    expect(wmWin.getActiveDetailTab()).toBe('settings');
+    expect(wmWin.getCleanupPromptSeq()).toBe(1);
+    wmWin.setDetailEscapeSuppressed(true);
+    wmWin.hideDetail();
+    expect(detail.visible).toBe(false);
+    expect(detail.skipTaskbar).toBe(true);
+
+    wmWin.openDetail();
+    expect(detail.visible).toBe(true);
+    const escWhileModalOpen = { preventDefault: vi.fn() };
+    detail.emitWebContentsEvent('before-input-event', escWhileModalOpen, {
+      type: 'keyDown',
+      key: 'Escape',
+    });
+    expect(escWhileModalOpen.preventDefault).not.toHaveBeenCalled();
+    expect(detail.visible).toBe(true);
+
+    // 模态框关闭解除抑制后，Esc 正常收起详情窗并同步移除任务栏项
+    wmWin.setDetailEscapeSuppressed(false);
+    const escAfterModalClose = { preventDefault: vi.fn() };
+    detail.emitWebContentsEvent('before-input-event', escAfterModalClose, {
+      type: 'keyDown',
+      key: 'Escape',
+    });
+    expect(escAfterModalClose.preventDefault).toHaveBeenCalledTimes(1);
+    expect(detail.visible).toBe(false);
+    expect(detail.skipTaskbar).toBe(true);
+
+    // macOS 下详情窗保持 skipTaskbar: true
+    const wmMac = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings(),
+      platform: 'darwin',
+      onHudPositionCommitted: vi.fn(),
+      onStateChanged: vi.fn(),
+    });
+    wmMac.openDetail({ tab: 'settings' });
+    const macDetail = mockWindows[2];
+    expect(macDetail.opts.skipTaskbar).toBe(true);
+    expect(macDetail.opts.minimizable).toBe(false);
+  });
+
+  it('skips pending position/size flush when prepareForQuit is called with skipFlush=true during uninstall cleanup', () => {
+    vi.useFakeTimers();
+    const onPositionCommitted = vi.fn();
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings(),
+      onHudPositionCommitted: onPositionCommitted,
+      onStateChanged: vi.fn(),
+    });
+
+    wm.createHudWindow();
+    const hud = mockWindows[0];
+    hud.bounds.x = 500;
+    hud.bounds.y = 220;
+    hud.emitWindowEvent('moved');
+
+    wm.prepareForQuit({ skipFlush: true });
+    vi.advanceTimersByTime(500);
+    expect(onPositionCommitted).not.toHaveBeenCalled();
+  });
+
+  it('applies uiZoomFactor to HUD and detail windows, keeps detail bounds untouched, and enforces minimal HUD anti-clipping', () => {
+    const onPositionCommitted = vi.fn();
+    const onSizeCommitted = vi.fn();
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings({
+        hudMode: 'standard',
+        hudSize: { width: 380, height: 420 },
+        uiZoomFactor: 1.15,
+      }),
+      onHudPositionCommitted: onPositionCommitted,
+      onHudSizeCommitted: onSizeCommitted,
+      onStateChanged: vi.fn(),
+    });
+
+    wm.createHudWindow();
+    const hud = mockWindows[0];
+    // 115% 下最小尺寸为 391x414，因此 380x420 初始化时被钳制为 391x420 并立即应用 zoomFactor
+    expect(hud.bounds.width).toBe(Math.round(HUD_MIN_WIDTH * 1.15));
+    expect(hud.bounds.height).toBe(420);
+    expect(hud.zoomFactor).toBe(1.15);
+    expect(hud.visualZoomLimits).toEqual([1, 1]);
+
+    hud.emitWebContentsEvent('did-finish-load');
+    expect(hud.zoomCalls.at(-1)).toBe(1.15);
+
+    // 打开详情浮层后同步应用相同缩放
+    wm.openDetail({ tab: 'chart' });
+    const detail = mockWindows[1];
+    expect(detail.zoomFactor).toBe(1.15);
+    const detailBoundsBeforeZoom = { ...detail.bounds };
+
+    // 标准模式下将缩放提升至 125%（新 minSize = 425x450）：HUD 被动撑大至 425x450，详情浮层尺寸纹丝不动，且不污染用户自定义 hudSize
+    expect(wm.applyUiZoomFactor(1.25)).toBe(1.25);
+    expect(hud.zoomFactor).toBe(1.25);
+    expect(detail.zoomFactor).toBe(1.25);
+    expect(detail.bounds).toEqual(detailBoundsBeforeZoom);
+    expect(hud.bounds.width).toBe(Math.round(HUD_MIN_WIDTH * 1.25));
+    expect(hud.bounds.height).toBe(Math.round(HUD_MIN_HEIGHT * 1.25));
+    expect(onSizeCommitted).not.toHaveBeenCalled();
+
+    // 标准模式下将缩放降回 100%：当前 425x450 处于 100% 合法区间内，窗口不强行改大小，仅放开最小尺寸下限至 340x360
+    const boundsBeforeZoomOut = { ...hud.bounds };
+    expect(wm.applyUiZoomFactor(1.0)).toBe(1.0);
+    expect(hud.bounds).toEqual(boundsBeforeZoomOut);
+    expect(hud.minWidth).toBe(HUD_MIN_WIDTH);
+    expect(hud.minHeight).toBe(HUD_MIN_HEIGHT);
+
+    // 切入极简模式后调大缩放至 150%：窗体按 480x318 等比联动且保持不可缩放，不污染标准模式尺寸
+    wm.applyHudMode('minimal');
+    expect(hud.resizable).toBe(false);
+    expect(hud.bounds.width).toBe(HUD_MINIMAL_WIDTH);
+    expect(hud.bounds.height).toBe(HUD_MINIMAL_HEIGHT);
+
+    wm.applyUiZoomFactor(1.5);
+    expect(hud.resizable).toBe(false);
+    expect(hud.bounds.width).toBe(Math.round(HUD_MINIMAL_WIDTH * 1.5));
+    expect(hud.bounds.height).toBe(Math.round(HUD_MINIMAL_HEIGHT * 1.5));
+    expect(onSizeCommitted).not.toHaveBeenCalled();
+  });
+
+  it('intercepts Ctrl/Cmd +/-/0 zoom shortcuts in both HUD and detail windows and routes to onZoomShortcut', () => {
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '=', control: true }, 'win32')).toBe('in');
+    expect(resolveZoomShortcutAction({ type: 'keyDown', code: 'NumpadAdd', control: true }, 'win32')).toBe('in');
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '-', control: true }, 'win32')).toBe('out');
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '0', control: true }, 'win32')).toBe('reset');
+    // NumLock 关闭时 Ctrl+Numpad0 等价 Ctrl+Insert（复制），不得误触发重置缩放
+    expect(
+      resolveZoomShortcutAction({ type: 'keyDown', key: 'Insert', code: 'Numpad0', control: true }, 'win32')
+    ).toBeNull();
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '+', meta: true }, 'darwin')).toBe('in');
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '+', control: true }, 'darwin')).toBeNull();
+    expect(resolveZoomShortcutAction({ type: 'keyDown', key: '+', control: true, alt: true }, 'win32')).toBeNull();
+
+    const onZoomShortcut = vi.fn();
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings(),
+      platform: 'win32',
+      onHudPositionCommitted: vi.fn(),
+      onZoomShortcut,
+      onStateChanged: vi.fn(),
+    });
+
+    wm.createHudWindow();
+    wm.openDetail({ tab: 'chart' });
+    const hud = mockWindows[0];
+    const detail = mockWindows[1];
+
+    const hudEvt = { preventDefault: vi.fn() };
+    hud.emitWebContentsEvent('before-input-event', hudEvt, {
+      type: 'keyDown',
+      key: '=',
+      code: 'Equal',
+      control: true,
+    });
+    expect(hudEvt.preventDefault).toHaveBeenCalledTimes(1);
+    expect(onZoomShortcut).toHaveBeenLastCalledWith('in', 'hud');
+
+    const detailEvt = { preventDefault: vi.fn() };
+    detail.emitWebContentsEvent('before-input-event', detailEvt, {
+      type: 'keyDown',
+      key: '0',
+      code: 'Digit0',
+      control: true,
+    });
+    expect(detailEvt.preventDefault).toHaveBeenCalledTimes(1);
+    expect(onZoomShortcut).toHaveBeenLastCalledWith('reset', 'detail');
+
+    // sendToView 仅发送到目标窗口
+    wm.sendToView('hud', 'shell:ui-zoom-toast', { zoomFactor: 1.05, action: 'in' });
+    expect(hud.sentMessages.at(-1)).toEqual({
+      channel: 'shell:ui-zoom-toast',
+      payload: { zoomFactor: 1.05, action: 'in' },
+    });
+    expect(detail.sentMessages).toHaveLength(0);
+  });
+
+  it('flushes pending move position before zoom-triggered resize on left half of screen', () => {
+    vi.useFakeTimers();
+    const onPositionCommitted = vi.fn();
+    const wm = new WindowManager({
+      preloadPath: '/preload.js',
+      rendererHtmlPath: '/index.html',
+      initialSettings: makeSettings({
+        hudMode: 'standard',
+        hudPosition: { x: 40, y: 80 },
+        hudSize: { width: 360, height: 400 },
+        uiZoomFactor: 1.0,
+      }),
+      onHudPositionCommitted: onPositionCommitted,
+      onStateChanged: vi.fn(),
+    });
+
+    wm.createHudWindow();
+    const hud = mockWindows[0];
+    // 用户刚把 HUD 拖到左半屏新位置，200ms 防抖尚未落盘前立刻触发放大
+    hud.bounds.x = 120;
+    hud.bounds.y = 140;
+    hud.emitWindowEvent('moved');
+
+    wm.applyUiZoomFactor(1.25);
+    expect(onPositionCommitted).toHaveBeenCalledWith({ x: 120, y: 140 });
+    expect(hud.bounds.x).toBe(120);
+    expect(hud.bounds.width).toBe(Math.round(HUD_MIN_WIDTH * 1.25));
   });
 });

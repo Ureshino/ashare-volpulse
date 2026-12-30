@@ -15,6 +15,10 @@ export default defineConfig({
     build: {
       minify: true,
       rollupOptions: {
+        input: {
+          index: resolve('src/main/index.ts'),
+          pluginWorker: resolve('src/main/plugins/workerEntry.ts'),
+        },
         external: ['node:sqlite'],
       },
     },

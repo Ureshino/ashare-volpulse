@@ -1,3 +1,4 @@
+import { formatBaselineCopy } from '../../core';
 import type { MarketDashboardState, VolumeStateType } from '../../shared/types';
 
 const WINDOWS_TRAY_TOOLTIP_MAX_LEN = 120;
@@ -45,6 +46,7 @@ export function formatTrayTooltip(state: MarketDashboardState | null): string {
   }
 
   const { marketTotal, status } = state;
+  const baselineTag = formatBaselineCopy(marketTotal.baselineMeta).trayTag;
   const flags: string[] = [];
   if (status.degraded || marketTotal.degraded) {
     flags.push('降级');
@@ -54,8 +56,14 @@ export function formatTrayTooltip(state: MarketDashboardState | null): string {
   }
 
   if (marketTotal.cumTurnover === null) {
-    const suffix = flags.length > 0 ? flags.join('/') : '降级';
-    return `${title}\n两市总成交额：不可用（${suffix}）`;
+    const suffixParts = [flags.length > 0 ? flags.join('/') : '降级'];
+    if (baselineTag) {
+      suffixParts.push(baselineTag);
+    }
+    const line = `${title}\n两市总成交额：不可用（${suffixParts.join(' · ')}）`;
+    return line.length > WINDOWS_TRAY_TOOLTIP_MAX_LEN
+      ? `${line.slice(0, WINDOWS_TRAY_TOOLTIP_MAX_LEN - 1)}…`
+      : line;
   }
 
   const turnoverText = formatTurnoverCompact(marketTotal.cumTurnover);
@@ -66,7 +74,14 @@ export function formatTrayTooltip(state: MarketDashboardState | null): string {
       ? ` ${ratioPct >= 0 ? '+' : ''}${ratioPct.toFixed(1)}%`
       : '';
 
-  const statusSuffix = flags.length > 0 ? ` · ${flags.join('/')}` : '';
+  const extraParts: string[] = [];
+  if (baselineTag) {
+    extraParts.push(baselineTag);
+  }
+  if (flags.length > 0) {
+    extraParts.push(flags.join('/'));
+  }
+  const statusSuffix = extraParts.length > 0 ? ` · ${extraParts.join(' · ')}` : '';
   const line = `两市：${turnoverText}（${volLabel}${ratioText}${statusSuffix}）`;
   const full = `${title}\n${line}`;
   return full.length > WINDOWS_TRAY_TOOLTIP_MAX_LEN

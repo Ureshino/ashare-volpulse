@@ -1,10 +1,13 @@
+import type { SymbolAlertOverride } from '../../core';
 import {
   ALLOWED_SLOPE_WINDOWS,
   MONITORED_INDEX_SYMBOLS,
   OPTIONAL_INDEX_SYMBOLS,
 } from '../../shared/constants';
+import { sanitizeSymbolThresholdRules } from '../../shared/thresholdRules';
 import type {
   SlopeWindowOption,
+  SymbolThresholdRules,
   WatchlistAddInput,
   WatchlistItemRow,
   WatchlistThresholdOverride,
@@ -35,7 +38,7 @@ function clampFinite(value: unknown, min: number, max: number, digits = 2): numb
 export function sanitizeWatchlistThresholds(
   raw: WatchlistThresholdOverride | null | undefined
 ): WatchlistThresholdOverride | null {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const out: WatchlistThresholdOverride = {};
 
   if (
@@ -67,7 +70,88 @@ export function sanitizeWatchlistThresholds(
   const cooldown = clampFinite(raw.cooldownMinutes, 1, 120, 0);
   if (cooldown !== undefined) out.cooldownMinutes = Math.round(cooldown);
 
+  // 扩展价格与涨跌幅阈值规则（价格保留最多 4 位小数兼容场内 ETF/LOF，非法/非正值忽略）
+  const priceAndPctRules = sanitizeSymbolThresholdRules(raw);
+  if (priceAndPctRules) {
+    if (priceAndPctRules.priceAbove !== undefined) out.priceAbove = priceAndPctRules.priceAbove;
+    if (priceAndPctRules.priceBelow !== undefined) out.priceBelow = priceAndPctRules.priceBelow;
+    if (priceAndPctRules.changePctAbove !== undefined) {
+      out.changePctAbove = priceAndPctRules.changePctAbove;
+    }
+    if (priceAndPctRules.changePctBelow !== undefined) {
+      out.changePctBelow = priceAndPctRules.changePctBelow;
+    }
+  }
+
   return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * 仅提取急放/急缩告警引擎所需的单股覆写字段（严禁把价格/涨跌幅阈值规则透传污染 AlertEngine 的 SymbolAlertOverride）。
+ */
+function extractVolumeSlopeOverride(sanitized: WatchlistThresholdOverride): SymbolAlertOverride {
+  return {
+    ...(sanitized.slopeWindow !== undefined ? { slopeWindow: sanitized.slopeWindow } : {}),
+    ...(sanitized.surgeSlopeThreshold !== undefined
+      ? { surgeSlopeThreshold: sanitized.surgeSlopeThreshold }
+      : {}),
+    ...(sanitized.surgeMultipleThreshold !== undefined
+      ? { surgeMultipleThreshold: sanitized.surgeMultipleThreshold }
+      : {}),
+    ...(sanitized.shrinkSlopeThreshold !== undefined
+      ? { shrinkSlopeThreshold: sanitized.shrinkSlopeThreshold }
+      : {}),
+    ...(sanitized.shrinkMultipleThreshold !== undefined
+      ? { shrinkMultipleThreshold: sanitized.shrinkMultipleThreshold }
+      : {}),
+    ...(sanitized.matchMode !== undefined ? { matchMode: sanitized.matchMode } : {}),
+    ...(sanitized.cooldownMinutes !== undefined
+      ? { cooldownMinutes: sanitized.cooldownMinutes }
+      : {}),
+  };
+}
+
+/**
+ * 解析自选股自定义急缩放告警覆写配置（实盘调度器与复盘回放统一复用）：
+ * 仅保留白名单合法急缩放字段并钳制越界值，自动剥离价格/涨跌幅阈值字段，绝不污染 AlertEngine。
+ */
+export function parseWatchlistAlertOverride(
+  item: Pick<WatchlistItemRow, 'alertEnabled' | 'customThresholdsJson'>
+): SymbolAlertOverride {
+  const base: SymbolAlertOverride = { enabled: item.alertEnabled };
+  if (!item.customThresholdsJson) return base;
+  try {
+    const parsed = JSON.parse(item.customThresholdsJson) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return base;
+    }
+    const sanitized = sanitizeWatchlistThresholds(parsed as WatchlistThresholdOverride);
+    if (!sanitized) return base;
+    return {
+      ...extractVolumeSlopeOverride(sanitized),
+      enabled: item.alertEnabled,
+    };
+  } catch {
+    return base;
+  }
+}
+
+/**
+ * 解析自选股自定义价格/涨跌幅阈值提醒规则（与急缩放覆写解耦输出）。
+ */
+export function parseWatchlistThresholdRules(
+  item: Pick<WatchlistItemRow, 'customThresholdsJson'>
+): SymbolThresholdRules | null {
+  if (!item.customThresholdsJson) return null;
+  try {
+    const parsed = JSON.parse(item.customThresholdsJson) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    return sanitizeSymbolThresholdRules(parsed as WatchlistThresholdOverride);
+  } catch {
+    return null;
+  }
 }
 
 /**

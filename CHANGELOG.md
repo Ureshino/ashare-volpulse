@@ -2,110 +2,146 @@
 
 本文件记录 `ashare-volpulse` 的主要变更历史。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.4.0] - 2026-12-29
 
-### Changed（实时分时纵轴改为 5% 一档自适应）
-- 实时分时图涨跌上下限由「板块上限的 80% / 100%」两档改为**按 5% 一档向上取整**（最低 ±5%，最高到板块涨跌停上限）：最大涨幅 ≤5% 展示 ±5%，>5% 且 ≤10% 展示 ±10%，>10% 且 ≤15% 展示 ±15%，>15% 且 ≤20% 展示 ±20%；科创板/创业板 20% 个股逐级到 ±20%，北交所 30% 个股按 ±5/10/15/20/25/30 档，主板 ST 5% 个股始终 ±5%。解决 688 个股当日涨幅不足 5% 时纵轴仍被撑到 ±8% 或更大、看不到日内波动的问题。
+### Added
+- **自定义 HTTP 数据源（Custom HTTP Provider v1）**：
+  - 支持通过标准 HTTP JSON 协议（`/v1/health`、`/v1/snapshots`、`/v1/intraday`、`/v1/calendar`、`/v1/search`）按能力接入用户自建行情桥接或外部行情服务，默认关闭且未启用时零网络请求。
+  - 支持在「设置 → 数据与系统 → 自定义 HTTP 数据源」配置服务地址、超时时间、分能力接管开关及 `Authorization: Bearer` 认证令牌（经系统 `safeStorage` 独立加密保存），支持一键连接测试、保存即热生效、超时/限流自动平滑回退内置公开源与定时恢复探测。
+  - 支持 `399006.SZ` 口径组声明（默认独立组 `custom`，防止自定义源与内置公开源跨源混算制造假放缩量），并配套本地 Mock HTTP 端到端测试。
+- **单文件 JS 插件系统（Plugin System v1）**：
+  - **单文件即插即用与声明式配置表单**：支持直接导入单个 `.js` / `.mjs` / `.cjs` 插件（ESM 与 CommonJS 双格式），通过 `configSchema` 声明 `global` 全局参数与 `perSymbol` 单标的覆写参数（支持 `number / boolean / string / select / secret`），自动在设置页与复盘控制台生成表单并校验持久化；覆盖更新同 ID 插件时自动迁移配置并继承已保存密钥。
+  - **两阶段安全导入与子进程物理隔离**：导入时先纯文本静态预览元信息、SHA-256 指纹与完整源码（防 TOCTOU，动态构造 `id`/`version` 自动拦截二次确认），用户信任后再经一次性校验进程原子落盘；托管文件被外部编辑时自动标记「本地已修改（待确认）」并暂停加载；实盘常驻 `liveWorker` 与复盘按需 `--replay-worker` 物理隔离，配合独立看门狗防止插件崩溃或卡死影响主看盘界面；`secret` 凭据经 `safeStorage` 加密存于 `plugin-secrets.enc`，不传入 `evaluate` 与回放并在日志中自动脱敏为 `[REDACTED]`。
+  - **实盘非阻塞调度、可视化扩展与多态告警**：支持在 `market_total` / `indices` / `watchlist` 范围执行同步评估与 `onAlert` / `onSchedule` 实盘异步钩子；插件输出统一接入 HUD 徽章与呼吸高亮、ECharts 分时双图稀疏叠加线与标记点、系统原生通知、提示音与异动事件流（`PLUGIN_SIGNAL`），并在 SQLite 新增 `installed_plugins` 表与 `alert_events.plugin_meta_json` 列。
+  - **防未来函数复盘回放与插件管理中心**：在「复盘回放控制台」支持勾选参与回放的插件、实时查看触发次数与单帧均耗、临时试调非敏感全局/单标的覆写参数并一键「应用插件参数到实盘」；设置页新增「插件扩展」子页（导入、实盘/回放双开关、参数配置、脱敏日志、打开目录、确认重载、重启插件进程、卸载），全量卸载清理同步覆盖 `plugins/`、`plugin-data/` 与 `plugin-secrets.enc`。
+  - **官方开箱示例插件**：内置 4 个完整示例（[`examples/plugins/`](examples/plugins/README.md)）：`vwap-t-trade.js`（均价线做T偏离与支撑压力叠加）、`market-auction-pulse.js`（大盘/指数集合竞价动量脉冲）、`feishu-webhook-forwarder.js`（飞书 Webhook 实盘告警转发）与 `lifecycle-schedule-report.cjs`（CommonJS 生命周期与定时简报）。
 
-### Fixed（指数不叠加分时画线 / 科创板成交量单位）
-- 指数与沪深两市聚合口径的实时分时图恢复简洁形态：只保留价格线与昨收 0 轴，不再叠加黄色均价线、红线/绿线乖离线及买入/卖出箭头，图上方也不再显示均价数值（日线 MA 文字仍保留）。个股保持原有的均价线与同花顺乖离线。
-- 修复科创板个股（688/689）没有实时均价线的问题：腾讯快照与 `day/query` 对科创板个股的成交量单位是「股」，而主板/ETF/指数是「手」；此前统一 ×100 导致累计成交量放大 100 倍、均价 = 成交额/成交量 只剩真实均价的 1/100，画不到价格区间内。新增按板块的成交量换算（688/689 ×1，其余 ×100），并补充解析层单元测试。
+### Changed
+- **CI 工作流加固**：升级 GitHub Actions 相关 Action 至 Node.js 24 兼容版本，并将每日定时 POSIX 门禁从 `macos-latest` 调整为 `ubuntu-latest`，消除定时任务超时波动。
 
-### Changed（实时分时自适应纵轴与均线文字展示）
-- 实时分时纵轴不再固定为板块涨跌停满幅，改为按板块上限与实际波动两档自适应（仍以昨收为 0 轴）：实际最大绝对偏离不超过板块上限一半时展示上限的 80%，超过半档后回到板块上限。例：10% 个股 ≤5% 展示 ±8%、超过 5% 展示 ±10%；科创板/创业板 20% 个股 ≤10% 展示 ±16%、超过 10% 展示 ±20%；北交所 30% 个股 ≤15% 展示 ±24%；主板 ST 5% 个股 ≤2.5% 展示 ±4%。指数与聚合口径保持原自适应 scale。
-- 实时分时取消 MA7 / MA15 / MA55 / MA233 四条水平虚线参考线，仅在图表上方与均价同一行用文字展示四条均线数值，文字颜色与各均线颜色保持一致；昨收点线保留。
+### 升级与回退说明
+- **升级（从 `v0.3.0` 及更早版本升级）**：支持平滑无损原地升级。首次启动会自动幂等创建 `installed_plugins` 表并为 `alert_events` 补充 `plugin_meta_json` 列（旧版 `v0.2.2` 及更早版本同时执行 `alert_events` 迁移），完整保留历史分时、告警记录、自选股、配置与加密 API Key；自定义数据源与插件默认均为空/关闭状态。
+- **回退至 `v0.3.0`**：可原地换回 `v0.3.0` 而无需删除数据库（新增的 `installed_plugins` 表与 `plugin_meta_json` 列不会被旧版查询触碰）；但若 `v0.4.0` 曾写入过插件告警（`PLUGIN_SIGNAL`），在 `v0.3.0` 异动事件流中会因无法识别该类型而降级展示为普通条目，且已导入插件与自定义源配置在旧版中不会生效。
+- **回退至 `v0.2.2` 及更早版本**：仍存在 `alert_events` 可空列降级不兼容，请按下方 `v0.3.0` 的回退步骤彻底退出应用后清理本地 SQLite 文件（`ashare-volpulse.sqlite` 及 `-wal` / `-shm`）。
 
-## [0.1.9] - 2026-12-24
+### Docs & Specs
+- 新增终端用户使用指南 [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)，精简并刷新 [`README.md`](README.md) 及界面截图。
+- 新增自定义 HTTP 数据源接入文档 [`docs/CUSTOM_PROVIDER.md`](docs/CUSTOM_PROVIDER.md)、规格 [`docs/specs/custom-http-provider.md`](docs/specs/custom-http-provider.md) 与实施计划 [`docs/specs/custom-http-provider-plan.md`](docs/specs/custom-http-provider-plan.md)。
+- 新增单文件 JS 插件使用与开发手册 [`docs/PLUGIN_GUIDE.md`](docs/PLUGIN_GUIDE.md)、唯一权威 TypeScript SDK 类型 [`docs/plugin-sdk/volpulse-plugin.d.ts`](docs/plugin-sdk/volpulse-plugin.d.ts)、规格 [`docs/specs/plugin-system.md`](docs/specs/plugin-system.md) 与实施计划 [`docs/specs/plugin-system-plan.md`](docs/specs/plugin-system-plan.md)，并统一登记至 [`docs/specs/README.md`](docs/specs/README.md)。
 
-### Changed（默认进入分时线）
-- 点击 HUD 进入「A 股实时能量看板」的入口（总成交额英雄区、「详」按钮、指数/自选股行）及详情页初始状态，默认页签由「分时能量」改为**「分时线」**；`WindowManager` 的 `activeDetailTab` 初始值同步改为 `'intraday'`。
-- 异动事件流 / 自选股管理中的「查看图表」跳转同样进入分时线页签。
-- 分时线页签没有「沪深两市」聚合口径的逐笔价格：实时分时页隐藏「沪深两市」胶囊，并在切到分时线且仍停留在聚合口径时自动切到首个指数，避免打开即空图。
+## [0.3.0] - 2026-12-25
 
-### Added（分时线同花顺风格）
-- 实时分时图纵轴改为**固定涨跌上下限 + 昨收 0 轴**：个股按板块区分 **±10%（主板，ST 5%）/ ±20%（创业板、科创板）/ ±30%（北交所）**，右轴同步显示 ±% 刻度；**指数与聚合口径没有涨跌停，保持原来的自适应 `scale`，不额外加涨跌幅区间**。昨收缺失时保持原自适应 scale，不臆造基准。
-- 分时图新增**实时均价线（VWAP = 累计成交额 / 累计成交量）**，黄色曲线叠加，tooltip 同时展示均价与相对昨收涨跌幅；均线/量价缺失分钟保持 null 不补零。
-- 分时图上方显示**实时均价数值**，数字颜色与均价线同为 `#f0b72f`；无有效均价时显示 `—`。
-- 实时分时新增**同花顺乖离线**：红线 = 均价 / 0.98848（红、线宽 2），绿线 = 均价 * 0.98848（绿、线宽 2）；按同花顺 `CROSS(A,B)`（前一根 A<=B 且当前 A>B）计算：`CROSS(红线,最新)` 在红线位置画向下卖出箭头，`CROSS(最新,绿线)` 在绿线位置画向上买入箭头。
-- 固定涨跌停区间外的日线均线参考线自动隐藏，避免被裁到坐标边界产生误导；状态栏显示当前板块涨跌停幅度。
-- 新增纯函数 `resolvePriceLimitPct()`、`buildIntradayAverageSeries()`、`resolveIntradayAxisBounds()`、`buildIntradayBandSeries()`、`buildIntradayBandSignals()`，并为板块上限、均价线、乖离线、CROSS 箭头、固定区间、0 轴刻度与 tooltip 补充单元测试。
+### Added
+- **能量对比基线可选（上一交易日 / 近 5 日同期均值）**：
+  - 在「设置 → 行情与监控」与「复盘回放」支持切换对比基线为 `上一交易日`（默认）或 `近 5 日同期均值`，均值仅取本地 SQLite 最近 2–5 个完整 240 分钟交易日计算，不足 2 日自动回退上一交易日（两市均值要求 `000001.SH` 与 `399106.SZ` 双边完整，`399006.SZ` 仅限同口径组历史日；不覆写昨日真实价格参照，全天预测沿用多日占比模板）。
+  - HUD、详情指标卡、分时双图、系统托盘提示、原生通知、异动事件流与离线回放校验（`npm run verify:replay`）全面同步基线口径与历史触发标签。
+- **量价四象限徽章**：
+  - 基于实时放缩量状态与涨跌幅判定「放量上涨 / 放量下跌 / 缩量上涨 / 缩量下跌」（含平盘浮点精度边界保护），统一展示于 HUD（含窄列适配）、详情浮层、ECharts 分时双图 Tooltip 与复盘回放视图。
+- **阈值提醒（两市成交额 / 全天预测 + 指数与自选股点位/涨跌幅）**：
+  - 支持在「设置 → 阈值提醒」配置两市累计成交额多档里程碑、两市全天预测成交额上下限（`10:00` 后解禁判定）及 8 只核心/扩展指数的点位上破/下破与涨跌幅提醒；支持在「自选股管理 → 阈值」配置个股/场内 ETF 价格（最高 4 位小数）与涨跌幅提醒。
+  - 仅在连续竞价观测到穿越时触发，当日每条规则最多提醒一次，首次观测已满足自动标记当日已达成不补发；统一接入 HUD 呼吸高亮、提示音、系统原生通知与异动事件流。
+- **设置页面子页面拆分与响应式侧边导航**：
+  - 将原单页长卷轴设置拆分为「行情与监控」「阈值提醒」「外观与窗口」「数据与系统」4 个子页面，采用左侧固定子导航 + 右侧独立滚动布局（窄窗或 `125%–150%` 高缩放倍率下自动折叠为顶部横向导航）。
+  - 支持会话内切页记忆、键盘方向键 / `Home` / `End` 切换、监控与阈值未保存草稿跨子页保留（API Key 明文框切离自动清空）、草稿/老板键冲突/新版本导航提示点，以及托盘「全量清理并退出」跨页直达确认弹窗。
 
-## [0.1.8] - 2026-12-09
+### Changed
+- **模块拆分与真实交易日回放回归基线**：按领域职责拆分主进程 IPC、行情轮询调度器（`PollingScheduler`）与设置面板分组组件，新增真实交易日脱敏回放夹具与端到端回放回归测试。
 
-### Added（均线扩到六条）
-- 分时线页签的**日K 与分钟K 图表新增 MA20 与 MA60**，均线从四条扩到六条：**MA7 / MA15 / MA20 / MA55 / MA60 / MA233**（按窗口由短到长排列，配色 `#f0b72f` / `#58a6ff` / `#ff8a65` / `#d2a8ff` / `#39c5cf` / `#56d364`）。
-- 日K / 分钟K 的**图例直接显示每条均线的最新数值**（如 `MA20 79.77`），不必再逐次移入 tooltip 读数。图例文字按各均线自身颜色着色；样本不足的窗口显示 `—`，不编造数值（与曲线 `null` 断线口径一致）。
-- 共享层新增 `INTRADAY_REFERENCE_MA_WINDOWS` 与 `pickIntradayMaSeries()`：六条均线一次算满，分时参考线只从结果中筛选，不重复计算。
+### Fixed
+- **设置表单草稿保护与数据库迁移加固**：修复重复 IPC 配置推送冲刷设置表单草稿与阈值保存竞态问题；修正未配置规则指数的默认勾选状态与窄屏对齐排版；`alert_events` 表迁移保留 `sqlite_sequence` 高水位，避免历史记录清理后复用意料外的告警 ID。
 
-### Changed（分时参考线仍为四条）
-- **实时分时图仍只画四条水平虚线参考线（MA7 / MA15 / MA55 / MA233）**，未跟随扩到六条：分时一天只有一条价格曲线，六条水平虚线连同右侧标签会互相压住，可读性反而下降。MA20 / MA60 只在日K 与分钟K 的曲线上呈现。
+### 升级与回退说明
+- **升级（从 `v0.2.2` 及更早版本升级）**：支持平滑无损原地升级。首次启动会自动在事务内幂等迁移本地 SQLite `alert_events` 表结构，完整保留既有历史分时、告警记录、自选股、参数配置与软件内加密 API Key，无需手动操作。
+- **回退（从 `v0.3.0` 降级回 `v0.2.2` 或更早版本）**：**存在降级不兼容**。因本版本新增阈值提醒并放宽了 `alert_events` 表的 `direction / slope / window_multiple / cum_ratio` 为可空（`NULL`），一旦新版触发并写入过阈值提醒，直接换回旧版打开「异动事件流」将因空值引发界面异常。若确需回退，请按以下步骤操作：
+  1. 从系统托盘**彻底退出应用**（确认无残留后台进程）。
+  2. 打开本地用户数据目录：Windows 为 `%APPDATA%\ashare-volpulse\`，macOS 为 `~/Library/Application Support/ashare-volpulse/`。
+  3. 删除以下 3 个 SQLite 文件（存在几个删几个，务必连同 WAL 伴随文件一并删除）：`ashare-volpulse.sqlite`、`ashare-volpulse.sqlite-wal`、`ashare-volpulse.sqlite-shm`。
+  4. 替换回旧版程序并启动，旧版会自动重建兼容空库。
+- **回退数据影响**：上述操作会清空本地历史分时、告警记录、自选股列表及窗口/监控参数设置；**不会删除**软件内加密保存的同花顺 API Key 与独立维护的全局 `credentials.env`（若使用应用内「全量清理并退出」，则会连同软件内加密 API Key 及开机自启/快捷方式一并清理）。
 
-### Fixed（个股日K 断连）
-- **个股日K 刷新失败、报 `UND_ERR_SOCKET`**：东方财富 `push2his.eastmoney.com/api/qt/stock/kline/get` 会被上游主动断连（TLS 握手与证书均正常，发出请求后服务端直接 `Empty reply`，undici 抛 `UND_ERR_SOCKET`）。实测该端点 20/20 全部失败，而**同域其它路径（`trends2`、`robots.txt`）仍为 200**，换 host / 直连 IP / 换 HTTP 版本 / 完整浏览器头 / 带 cookie 均无效，属上游针对性拦截而非本地网络问题。
+### Docs & Specs
+- 新增技术债与 v0.3 特性规范：[`docs/specs/tech-debt-module-split-and-replay-fixtures.md`](docs/specs/tech-debt-module-split-and-replay-fixtures.md)、[`docs/specs/multi-day-baseline.md`](docs/specs/multi-day-baseline.md)、[`docs/specs/volume-price-quadrant.md`](docs/specs/volume-price-quadrant.md)、[`docs/specs/threshold-alerts.md`](docs/specs/threshold-alerts.md)、[`docs/specs/settings-subpages.md`](docs/specs/settings-subpages.md)，并统一登记至 [`docs/specs/README.md`](docs/specs/README.md)。
+- 在 [`AGENTS.md`](AGENTS.md) 补充独立特性分支开发、本地及时提交与发版同步约束。
 
-### Fixed（打包产物版本号）
-- **`npm run package` 产物名里的版本号不跟随 `package.json`**：`scripts/package-app.mjs` 的 `resolvePackageVersion()` 原先在 `package.json` 之前读取 `git describe --tags`，只要工作区里存在旧 tag（如 `v0.1.7`）就命中该分支，导致 `package.json` 已是 0.1.8 而产物仍叫 `ashare-volpulse-0.1.7-mac-arm64.dmg`、app 内 `CFBundleShortVersionString` 也是 0.1.7。
-- 优先级改为：**`APP_VERSION` 环境变量 → CI 的 `GITHUB_REF_NAME`（`v*` tag）→ `package.json`**，本地 git tag 不再参与决策；CI 路径不变（发布流程本就会先 `npm version` 同步 package.json，tag 仍是权威）。
-- 新增 `resolveVersionDrift()` / `describeVersionDrift()`：仅在 package.json 版本与最近 tag 不一致时打印警告，提示发版前补打 tag，不改变产物版本。
-- 新增 `tests/scripts/packageVersion.test.ts`（9 例）与 `scripts/package-app.d.mts` 类型声明，锁定解析优先级与漂移判定；实测 `-c.extraMetadata.version=0.1.8` 构建后 `Info.plist` 的 `CFBundleShortVersionString` 为 `0.1.8`。
+## [0.2.2] - 2026-12-10
 
-### Added（日K 降级到腾讯）
-- **日K 自动降级到腾讯 `fqkline`**：`KlineProvider.fetchDaily()` 先试东财，遇到错误或空序列即切腾讯日K（`web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=<code>,day,,,500,qfq`），返回 501 根、`qfq` 前复权口径与东财 `fqt=1` 逐日核对一致（`sh600000` 2026-07-08 均为 开 8.43 / 收 8.58）。切换成功后在响应中标记 `degraded`，界面状态栏显示「降级：东方财富日K不可用（…），已切换腾讯财经」。
-- 新增 `parseTencentDailyKlineResponse()`：同时接受个股 `qfqday` 与指数 `day` 两种响应键；腾讯日K 不提供成交额，`amount` 保持 `null`（不估填），成交量按手 ×100 转股；昨收取序列倒数第二根收盘价（腾讯 `prec` 实测 `sz002384` 为 101.09，并非昨收 74.98，不可用）。
+### Fixed
+- **告警总闸门与自选股阈值安全清洗**：修复关闭「启用全局告警」（或复盘回放关闭「开启急缩放推演」）后单股提醒开启的自选股仍继续触发告警的问题，现将全局开关作为独立前置总闸门；实盘调度器与复盘回放统一复用 `parseWatchlistAlertOverride` 清洗 `custom_thresholds_json`，自动忽略 `null`、非法类型、未开放字段并钳制越界数值。
+- **快照源故障转移快速恢复**：修复切入故障转移链末端源（同花顺或新浪）后连续失败或遇限流被 5 分钟主源探测冷却锁死的问题，支持末端失效回切主公开源；用户在运行期清除同花顺 API Key 后，若当前滞留在同花顺兜底且无其他可用凭据，立即切回主公开源并刷新状态。
+- **跨缺口与中途启动 1 分钟增量柱防伪造**：盘中分钟闭合落盘、腾讯分时解析及图表增量构建统一校验紧邻上一分钟与 `09:25` 集合竞价锚点，缺失前序锚点时保持 `null` 而不再将跨多分钟乃至半天累计成交额伪造进单根 1m 增量柱（含既有 SQLite 数据库 `intraday_bars.bar_turnover` 幂等迁可空）；东方财富分时改为先按分钟升序排列后再累加累计成交量与成交额。
+- **原生通知点击跳转稳定性**：`AlertDispatcher` 维护活跃 Electron `Notification` 实例强引用并在 `click` / `close` / `failed`、超时兜底或应用退出时释放，避免 V8 垃圾回收导致通知弹出数秒后点击失效。
+- **同花顺场内 ETF/LOF 兜底与三方搜索过滤**：同花顺紧急兜底快照将沪深场内 ETF/LOF 拆出并逐标调用 `GET /api/fund/market/snapshot`（兼容 `open_price` / `prev_price` 字段），单只基金不支持或失败时不阻断同批次指数与普通 A 股快照；同花顺检索显式限定 `asset_type=a-share,a-share-index,fund-etf,fund-lof`，且同花顺、东方财富与腾讯三方搜索统一过滤外币沪深 B 股（`900xxx.SH` / `200xxx.SZ`）及债券/逆回购代码。
+- **自动更新安装前二次完整性复验**：Windows 解压替换与 macOS 打开 `.dmg` 执行 `applyInstall` 前，强制核对文件体积、`SHA256SUMS.txt` 清单并重新计算本地文件 SHA-256，防止跨重启缓存被篡改或损坏（TOCTOU），校验失败时拦截安装、清理损坏缓存并进入错误提示态。
+- **分时双图收盘标注与纯散点 Tooltip 修正**：统一分时双图槽位 `240` 在 X 轴刻度、十字准星与 Tooltip 标题中的 `15:00` 展示；修复图例隐藏折线/柱状图仅保留异动散点时 Tooltip 错位展示 `09:25` 的问题。
+- **工程配置与测试稳定性**：同步对齐 `package.json` 版本号与发版记录，在 `vitest.config.mts` 补齐 `@renderer` 路径别名，并加固 Windows 更新测试超时与异步时序稳定性。
 
-### Added（自选股 K 线本地缓存）
-- **自选股 K 线文件缓存**：`<userData>/kline-cache/<代码>_<周期>.json`，一只标的一个周期一份文件（20–80KB）。三类写入方（日K、分钟K 各档）各自独立，互不覆盖。
-- 取数路径三档降级，核心目标是**省掉整车重取**而不是省掉刷新：
-  - **整段命中**（缓存最后一根 == 应有数据日期 且 年龄在 TTL 内）→ **零请求**返回。
-  - **尾部增量**（缓存已含当日但盘中已过期）→ 日K 只取 10 根、分钟K 只取 30 根，按时间键合并（同 `time` 以新取的为准），超上限裁掉最旧一段。
-  - **整段回源**（跨日首刷 / 缓存缺失 / 增量失败 / 增量返回空序列）。
-- TTL 按阶段分档：盘中**日K 60 秒**（与日K 自动刷新下限对齐）、**分钟K 0 秒**（分钟图必须跟住节拍，靠增量省流而非复用整份）；盘前/午休/盘后/非交易日为**无穷**，跨日失效由「最后一根日期 == 应有日期」判定，不依赖墙上日期，因此周末与节假日反复打开分时页也零请求。
-- 昨收口径：缓存与增量合并后**重新按序列倒数第二根推导**，避免增量段自己的倒数第二根导致口径漂移。
-- 只缓存自选股（`isCacheable` 回调），随手搜索的非自选股不落盘；启动时清理 30 天未更新的孤儿文件。
-- 回源彻底失败（东财+腾讯同时不可用）但有旧缓存时，返回缓存并标记 `degraded` + 原因文案（含缓存写入时刻），**绝不把过期数据当实时数据**；无缓存时原样抛出，不伪造空序列。
-- 空序列不写缓存（否则「今天还没开盘」会被固化成命中，之后再也刷不出数据）。
-- 缓存**永远不是真相来源**：文件缺失/JSON 损坏/版本不符/字段非法一律按未命中并删除坏文件；写失败只 `console.warn`，不让缓存成为新的失败点。写入走「临时文件 + rename」，进程被杀不留半截 JSON。
-- 界面：状态栏新增缓存出处提示（命中显示 `本地缓存 · HH:mm:ss`，否则 `实时取数`）；手动「立即刷新」以 `forceRefresh` 强制回源（仍走增量）。
-- 新增 `src/core/klineCachePolicy.ts`（纯策略，零 IO）、`src/main/storage/klineCacheStore.ts`（文件读写门面）、`src/main/providers/klineCacheService.ts`（三档降级编排）；`KlineProvider.fetchDaily/fetchMinute` 增加 `{ limit }` 以支持增量取数。
+### Changed
+- 新增跨平台启动前置检查脚本 [`scripts/ensure-electron.mjs`](scripts/ensure-electron.mjs) 与 `npm run ensure:electron` / `predev` / `prepreview` 钩子：新环境本地启动时若缺少 Electron 二进制自动通过国内镜像补全（失败自动回退官方源，CI 保持官方直连），解决 `Error: Electron uninstall` 报错。
 
-### Docs
-- `README.md`、`docs/DATA_SOURCES.md`（4.5 节）同步六条均线口径，并补记「分时参考线为 7/15/55/233 子集」的取舍理由与「图例项名称必须保持纯窗口名，否则点击开关对不上 series」这个实现约束。
-- `docs/DATA_SOURCES.md` 4.5.3 新增 **A2 腾讯 `fqkline` 日K 备源**小节（端点、`n` 上限实测、`qfqday`/`day` 键差异、复权口径核对、降级链），并在 4.5.1 结论处加更新提示；`README.md` 数据口径同步。
-- `docs/DATA_SOURCES.md` 新增 **4.5.7 自选股 K 线本地缓存**小节（落盘形态、三档取数路径、应有数据日期、TTL 分档、昨日收盘价重推、降级标注、日历为空时的冻结风险），第 1 节选型总览补一行缓存口径。
+### Docs & Specs
+- 新增全量审查报告 [`docs/AUDIT_REPORT.md`](docs/AUDIT_REPORT.md) 与缺陷修复规范 [`docs/specs/audit-bugfixes-and-hardening.md`](docs/specs/audit-bugfixes-and-hardening.md) 并登记至 [`docs/specs/README.md`](docs/specs/README.md)。
+- 在 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`README.md`](README.md) 补充新环境镜像安装指引与 `Error: Electron uninstall` 排障说明。
+
+## [0.2.1] - 2026-12-04
+
+### Added
+- 新增全局界面缩放能力（`85%–150%`，步进 `5%`，默认 `100%`），基于 Electron 原生缩放同步高清放大悬浮窗 HUD、详情浮层与 ECharts 分时能量双图（Issue #5）：
+  - **多入口实时调节**：详情浮层「设置」页新增「界面缩放」区域，支持常用档位（`90% / 100% / 115% / 125% / 140% / 150%`）、基于物理屏幕坐标（`screenX`）驱动的无漂移实时滑块及一键「恢复默认 100%」；系统托盘右键菜单同步新增「界面缩放」子菜单。
+  - **窗口内快捷热键与轻提示**：焦点位于 HUD 或详情浮层时，支持 `Ctrl/Cmd + + / - / 0` 实时放大、缩小与重置，并拦截原生默认缩放防止状态脱节（含 macOS 自定义应用菜单适配与 Windows `Ctrl+Insert` 防误判），触发后在当前窗口角落展示短暂缩放轻提示。
+  - **窗口边界最小干预与防裁切联动**：极简模式 HUD 按当前倍率等比联动尺寸（`round(320 × scale) × round(212 × scale)`，受显示器工作区钳制）并保持贴边对齐，确保 3 条自选股完整可见且不污染标准模式自定义尺寸；标准模式 HUD 尊重用户当前窗体尺寸，仅在倍率升高导致小于新最小尺寸时自动最小干预扩窗；详情浮层保持用户当前窗体大小，顶栏支持高倍率流式折行。
+  - **ECharts 图表高清同步与持久化**：倍率变更引起 `devicePixelRatio` 变化时自动刷新/重建「分时能量」与「复盘回放」中的 ECharts 双图画布，保证折线与刻度锐利清晰；缩放配置持久化至本地 SQLite 并在重启后自动恢复。
+
+### Docs & Specs
+- 新增全局界面缩放轻量规范 [`docs/specs/ui-zoom-scaling.md`](docs/specs/ui-zoom-scaling.md) 并登记至 [`docs/specs/README.md`](docs/specs/README.md)。
+- 在 [`README.md`](README.md) 与 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 补充全局界面缩放功能与 `Ctrl / Cmd + + / - / 0` 快捷键说明。
+
+## [0.2.0] - 2026-12-02
+
+### Added
+- 新增跨平台（Windows / macOS）应用内自动更新能力（基于 GitHub Release 检查、断点续传下载与 SHA-256 完整性校验）：
+  - **静默检查与设置控制**：应用启动后默认后台静默检查最新正式 GitHub Release（不弹窗、不发系统通知），设置页新增「应用更新」区块，支持开关「启动时自动检查更新」与手动「检查更新」。
+  - **非打扰更新提示条与 Changelog 弹窗**：检测到新版本后仅在详情浮层「分时能量」主视图与「设置」页顶部展示紧凑更新提示条，支持弹窗安全渲染该版本 Release Notes（支持 `Esc` 仅关闭弹窗与 `https://` 外链系统浏览器打开）。
+  - **断点续传下载与校验**：按平台与架构匹配 `win-x64.zip` / `mac-arm64.dmg` / `mac-x64.dmg` 资产，支持暂停、断网恢复及重启应用后通过 HTTP `Range` / `If-Range` 续传，下载完成后自动比对同版本 `SHA256SUMS.txt`，校验失败自动清理并报错。
+  - **平台安装闭环**：Windows 支持退出前预解压校验核心文件与目录权限，退出后由独立脚本备份替换并自动拉起新版（替换中途失败自动回滚，绝不触碰 SQLite/配置等用户数据）；macOS 支持下载校验后一键打开对应 `.dmg` 引导拖入 `/Applications` 覆盖安装。
+- 新增全分支 CI 单测门禁工作流 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：覆盖所有分支 `push` 与合入 `main` 的 `pull_request`，在 `windows-latest` 与 `macos-latest` 双端执行 `typecheck` + `test` + `build`，并通过统一汇总 Job `Unit Test Gate` 支撑 `main` 分支保护拒绝合并策略。
+- 增强 GitHub Issue Bot CLI（[`scripts/github-issue-bot.mjs`](scripts/github-issue-bot.mjs)）：新增 `close`（支持 `--reason completed|not_planned`、`--dry-run`）与 `reopen` 子命令及对应单元测试。
+
+### Docs & Specs
+- 新增应用内自动更新轻量规范 [`docs/specs/app-auto-update.md`](docs/specs/app-auto-update.md) 并登记至 [`docs/specs/README.md`](docs/specs/README.md)。
+- 在 [`docs/GITHUB_ISSUE_BOT.md`](docs/GITHUB_ISSUE_BOT.md) 补充 `close` / `reopen` 命令用法与 Windows PowerShell 参数传递提示。
+
+## [0.1.8] - 2026-12-01
+
+### Added
+- 新增跨平台（Windows / macOS）应用内「全量卸载清理」能力（无需安装器），提供详情浮层「设置 → 卸载与全量清理」与系统托盘右键「卸载清理…」双入口，统一进入含实时路径清单、开发态警示与安全保留说明的二次确认弹窗：
+  - **Windows**：校验归属并清理 Electron 45 通知激活器自动创建的开始菜单快捷方式、精准三重匹配删除本应用 `HKCU\Software\Classes\CLSID` 激活器与 `AppUserModelId` / 开机自启注册表残留（绝不误删其他 Electron 应用）、清理本地 SQLite（含 `-wal` / `-shm`）与加密 API Key，并在退出释放文件锁后自动清空 `%APPDATA%\ashare-volpulse\`。
+  - **macOS**：关闭登录自启、清理本地 SQLite 与加密 API Key，并在退出后自动清空 `~/Library/Application Support/ashare-volpulse/`。
+  - 严格保护程序本体目录及独立维护的全局同花顺凭据文件（`hithink-finance/credentials.env`），采用两阶段清理策略（外部清理失败可回滚且绝不误关库或强删运行中目录）。
+- 优化 Windows 下详情浮层（含分时能量、复盘回放、自选股、异动事件流、设置等全部页签）窗口行为：打开时在 Windows 任务栏驻留显示并支持最小化/还原与聚焦切换（随包解包 `icon.ico` 保障图标显示）；收起、按 `Esc` 或触发老板键后同步隐藏任务栏项，紧凑 HUD 仍保持不占任务栏。
+
+### Docs & Specs
+- 在 [README.md](README.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 中补充 Windows 下 Electron 45 原生通知激活器自动创建开始菜单快捷方式与 `HKCU` 注册表项的行为说明，以及双端彻底清理/卸载指引。
+- 新增轻量规范 [docs/specs/uninstall-cleanup-and-detail-taskbar.md](docs/specs/uninstall-cleanup-and-detail-taskbar.md) 并登记至 [docs/specs/README.md](docs/specs/README.md)。
 
 ## [0.1.7] - 2026-11-28
 
 ### Added
-- 详情浮层新增「分时线」页签（位于原「分时能量」左侧）：仿同花顺个股页，支持**实时分时 / 日K / 分钟**三种图表模式，分钟模式可在 **120 / 60 / 30 / 15 / 5 分** 之间切换，默认 15 分。
-- 每张图表默认叠加 **MA7 / MA15 / MA55 / MA233** 四条均线（日K 与分钟K 为曲线；实时分时因日线均线在单个交易日内为定值，改为四条水平虚线参考线 + 昨收点线）。
-- 日K 走东方财富 `push2his` kline（`fqt=1` 前复权，`lmt=500`）；分钟K 走腾讯 `ifzq.gtimg.cn` mkline（同为前复权口径，`n=800` 是服务端上限且能让 120/60/30/15/5 分周期都算满 MA233）。
-- 日K 与分钟K 图表支持滚轮/滑块缩放（分钟K 单次最多 800 根，需局部放大观察），蜡烛红涨绿跌、成交量柱与蜡烛同色。**默认窗口为日K 最近 120 根、分钟周期最近 50 根**（5/15/30/60/120 分统一 50 根，切换档位后密度一致；数据不足时自动展示全部）。
-- 异动事件流新增「**当日回踩到位**」告警类型与对应筛选按钮（蓝菱色标识，与红涨绿跌的涨跌语义区分）：
-  - 判定口径：以 **15 分钟 / 30 分钟周期自身的 MA55** 为支撑线；某根 K 线**最低价触及 MA55 上方 0.3% 以内**视为回踩到位，且**下一根收盘重新站上 MA55**（未继续下跌）才确认。
-  - 附加前提：当日 **5 分钟 K 线**中必须已经出现过收盘价高于自身 MA55（即当日曾上穿支撑线），避免在下跌趋势中误报。
-  - 触发范围：仅盘中（上午盘 / 下午盘）每 60 秒扫描一次，**只扫自选股**（控制每分钟请求量），同一标的同一交易日只上报一次。
-  - 主进程新增 `scanPullbacks()` 独立扫描链路，复用 `KlineProvider` 的腾讯分钟 K 取数，不复用能量告警的斜率/量比判定；告警音色、HUD 横幅、图表散点、事件流徽章均已支持第三方向。
-- 新增 IPC 通道 `kline:get` 与 `window.api.getKline()`，主进程统一经 `KlineProvider` 取数。
-- 图表浮层（tooltip）在价格后附**涨跌幅**（紧跟数字，粗体强调）：分时能量图与分时线页的实时分时图按**昨收**计算当日涨跌幅；日K / 分钟K 蜡烛图按**前一根 K 线收盘价**计算该根涨跌幅（K 线标准口径，首根无前收时不显示）。颜色遵循 A 股红涨绿跌（涨=粗体红、跌=粗体绿、平=粗体中性），昨收缺失时只显示价格、不臆造比例。
-- 分时线页签的图表标题行右侧常驻**名称 + 股票代码 + 最新价 + 当日涨幅**（如 `东山精密 002384 79.77 +10.00%`），与同花顺个股页一致。
-- 分时线页签支持**自动刷新**，节拍与「分时能量」共用同一个源（主进程调度器的 `pollingIntervalSec`，默认 3s、连续失败退避至多 30s）：分钟模式跟满节拍；日K 与实时分时的日K参考线放宽到至少 60 秒（日K 盘中只有最后一根变动）。仅在盘中四阶段（集合竞价/竞价间隙/上午盘/下午盘）启用，午休与盘后自动暂停并在状态栏标注。自动刷新为**静默刷新**，不切换「刷新中…」文案、不闪空态。
+- 新增独立「复盘回放」控制台（详情浮层独立页签），与后台实盘轮询、HUD 实时看板及实盘告警通道完全隔离：
+  - 支持选择本地 SQLite 近 30 个已录制交易日（常规分时补齐同步落盘腾讯/东财近 5 日数据，新下载开箱即用），选中后默认一次性推演至 `15:00` 并立即可见全天急放/急缩三角与回放异动流。
+  - 提供完整播控条：从头播放（`09:25 → 15:00`）、播放/暂停、倍速切换（`1x / 2x / 4x / 8x`）、时间轴拖拽定位（Seek）、单步前后退（`-1m / +1m`）、键盘快捷键（`Space / ← / →`）及点击异动记录自动定位对应标的与分钟。
+  - 提供独立临时参数调优区（默认继承实盘配置），支持在不影响实盘的情况下调参重演、一键重置及「应用为实盘配置」持久化热生效。
+  - 回放告警严格仅存内存并带有 `[回放]` 前缀，绝不写入 `alert_events` 或弹出系统通知；新增独立的回放提示音开关（默认静音，开启后仅在动态播放推进触发时发声）。
+- 普通「分时能量」页签在盘后/休市静态复盘（非午休）且当日无实盘告警记录时，新增引导横幅一键携带当前标的与日期跳转至「复盘回放」控制台。
 
 ### Fixed
-- 修正日K 图 233 日均线在默认视窗内断裂的问题：`computeKlineMa` 严格按「窗口不足不凑数」处理，MA233 要到第 233 根才开始有值，而日K 默认视窗是最近 120 根 —— 原先只取 `lmt=320` 时视窗起点落在 `index 200`（早于 MA233 的首个有效点 `index 232`），视窗前 32 根的 MA233 为 `null`，画出来就是断线。现将 `DAILY_KLINE_LIMIT` 提到 **500**（下限 `233 + 120 - 1 = 352`，另留 148 根拖动余量），使默认视窗全程有 MA233；**不通过缩短窗口或从视窗起点重算来「凑线」**，样本确实不足的新股仍保持 `null` 断线。
-- 修正实时分时涨跌幅基准取错源的问题：`parseEastmoneyKlineMeta()` 原先读东财 `data.preKPrice` 当昨收，但该字段是上游「参考价 / 上一报告期收盘」，与真实昨收不符（实测 `0.002384` 东山精密 `preKPrice=55.12` 而真实昨收 `72.52`，会把 +10.00% 算成 +44.72%；`0.300750` 宁德时代 `227.37` vs `204.22`）。现改为从日K 序列的**倒数第二根收盘价**推导昨收，序列不足两根时返回 `null` 而不补零。
-- 补上「上证指数卡片被隐藏」时大盘分时能量图的涨跌幅：`MarketTotalState.shReference` 新增 `prevClose` 字段（主进程优先取上证快照昨收，回落昨日分时最后一根点位；回放模式取昨日分时最后一根），`buildEnergyChartDataset` 在该分支给 `pricePrevClose` 赋值，此前该路径 tooltip 完全无法显示涨跌幅。
+- 将 [SecretStore](src/main/storage/secretStore.ts) 与主进程凭据初始化/IPC 链路全面迁移至 Electron 45+ 异步 `safeStorage` API（`isAsyncEncryptionAvailable` / `encryptStringAsync` / `decryptStringAsync`），消除运行时同步接口废弃告警并支持自动重加密回写。
+- 统一复用序列缺口守卫 `hasSeriesGap`，补齐回放引擎对历史分钟缺口（`SERIES_GAP` / `SERIES_INCOMPLETE`）与残缺基线日（`PREV_SERIES_INCOMPLETE`）的显式降级标识，以及日历缓存滞后时的本地基线日解析。
+- 后台异步补齐自选股或新分钟线落盘后按需自动刷新回放缓存，确保切换页签重挂载与播放期间参数草稿编辑互不覆盖。
 
-### Changed
-- 详情页标的切换胶囊（沪深两市 / 指数 / 自选股）提取为共享片段，`分时能量` 与 `分时线` 两个页签共用，切换标的后两页同步联动。
-- `DetailTab` 类型新增 `'intraday'` 取值。
-- `AlertDirection` 类型扩展为 `'SURGE' | 'SHRINK' | 'PULLBACK'`，并把方向的中文名、色调与徽章样式集中到 `src/shared/alertDirection.ts`（`getAlertDirectionMeta`），消除此前散落在事件流、HUD、提示音、系统通知里的 `direction === 'SURGE' ? ... : ...` 二值判断。
-
-### Notes
-- 缺失数据一律保持 `null` 并断线/空态提示，**绝不用 0 或估算值填充**；均线窗口样本不足时该点即 `null`（`connectNulls: false`）。
-- 沪深两市（`MARKET_TOTAL`）为聚合口径、无逐笔分时价，其分时线页会给出明确空态提示。
-
-### Docs & Specs
-- `docs/DATA_SOURCES.md` 新增第 4.5 节「K 线数据源（分时线页签专用）」，记录两源周期上限实测、复权口径一致性约束、端点字段契约（含腾讯 mkline 时间戳为 12 位、`n≥900` 被截回 320 两个坑）、均线计算规范，以及**日K 请求条数下限的推导**（MA233 预热 232 根 + 默认视窗 120 根 → 至少 352 根，实测取 500）。
+### Docs & CI
+- 精简 [README.md](README.md) 为面向终端用户的简洁介绍，并将技术栈、算法口径、数据源策略及开发打包说明拆分至独立技术文档 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+- 新增轻量规范 [docs/specs/interactive-replay-console.md](docs/specs/interactive-replay-console.md) 并登记至 [docs/specs/README.md](docs/specs/README.md)。
+- 配置 GitHub Release 构建工作流自动从 `CHANGELOG.md` 提取对应版本变更记录作为 Release Notes。
 
 ## [0.1.6] - 2026-11-26
 

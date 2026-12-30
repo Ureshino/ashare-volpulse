@@ -1,4 +1,6 @@
+import { tencentVolumeShares } from '../../shared/tencentVolume';
 import { minuteIndexToLabel, upstreamMinuteLabelToIndex } from '../../core/tradingClock';
+import { classifySupportedSymbol } from '../../shared/constants';
 import type {
   IntradayBarRow,
   IntradayDayData,
@@ -31,22 +33,10 @@ function unescapeUnicode(raw: string): string {
 }
 
 /**
- * 腾讯成交量单位换算为「股」。
- * 主板/ETF/指数返回「手」，需 ×100；科创板个股（688/689）返回「股」，无需再乘。
- * 实测：sh688981 快照 parts[6]=8730107（股）、成交额 9.66 亿、价格 111.16 → 8730107×111≈9.7 亿。
- */
-function toTencentVolumeShares(rawVolume: number, symbol: string): number {
-  if (!Number.isFinite(rawVolume) || rawVolume < 0) return 0;
-  const ticker = symbol.trim().toUpperCase().split('.')[0] ?? '';
-  const alreadyShares = ticker.startsWith('688') || ticker.startsWith('689');
-  return rawVolume * (alreadyShares ? 1 : 100);
-}
-
-/**
  * 解析腾讯批量实时快照响应（GB18030 解码后的文本）。
  * 严格对齐 docs/DATA_SOURCES.md §4.1 A：
  * - 成交额首选 parts[35] 第三段（精确到元，×1），缺失时回退 parts[37] × 10000（万元 → 元）
- * - 成交量 parts[6] 为手，统一 × 100 转为股
+ * - 成交量 parts[6] 按标的和量价关系统一转为股
  */
 export function parseTencentSnapshotResponse(text: string): Map<string, QuoteSnapshot> {
   const result = new Map<string, QuoteSnapshot>();
@@ -103,7 +93,7 @@ export function parseTencentSnapshotResponse(text: string): Map<string, QuoteSna
       low: Number.isFinite(low) ? low : price,
       changeAmt: Number.isFinite(changeAmt) ? changeAmt : 0,
       changePct: Number.isFinite(changePct) ? changePct : 0,
-      volumeShares: toTencentVolumeShares(volumeHands, symbol),
+      volumeShares: tencentVolumeShares(symbol, volumeHands, turnover, price),
       turnover,
       tradeDate: parsedTime.tradeDate,
       timestampMs: parsedTime.timestampMs,
@@ -203,13 +193,14 @@ export function parseTencentIntradayResponse(
     const bars: IntradayBarRow[] = [];
     for (const entry of rawEntries) {
       const prevBar = bars.length > 0 ? bars[bars.length - 1] : null;
-      let barTurnover: number;
-      if (prevBar) {
+      let barTurnover: number | null;
+      if (prevBar && prevBar.minuteIndex === entry.minuteIndex - 1) {
         barTurnover = Math.max(0, entry.cumTurnover - prevBar.cumTurnover);
       } else if (entry.minuteIndex === 0 && auction) {
         barTurnover = Math.max(0, entry.cumTurnover - auction.auctionTurnover);
       } else {
-        barTurnover = entry.cumTurnover;
+        // 跨缺口、首根非 minuteIndex=0 或首分钟缺少 09:30 竞价锚点时无法确定单分钟增量，保持 null
+        barTurnover = null;
       }
 
       bars.push({
@@ -218,7 +209,7 @@ export function parseTencentIntradayResponse(
         minuteIndex: entry.minuteIndex,
         minuteStr: minuteIndexToLabel(entry.minuteIndex),
         price: entry.price,
-        cumVolume: toTencentVolumeShares(entry.cumVolHands, symbol),
+        cumVolume: tencentVolumeShares(symbol, entry.cumVolHands, entry.cumTurnover, entry.price),
         cumTurnover: entry.cumTurnover,
         barTurnover,
         source: 'tencent',
@@ -260,6 +251,7 @@ export function parseTencentSearchResponse(text: string, limit = 10): TickerSear
     const typeTag = (parts[4] ?? '').toUpperCase();
 
     if ((market !== 'sh' && market !== 'sz') || !/^\d{6}$/.test(ticker)) continue;
+    if (typeTag.includes('GP-B') || typeTag.includes('ZQ')) continue;
     const isStock = typeTag.includes('GP-A');
     const isIndex = typeTag.includes('ZS');
     const isFund =
@@ -271,6 +263,8 @@ export function parseTencentSearchResponse(text: string, limit = 10): TickerSear
 
     const exchange = market === 'sh' ? 'SH' : 'SZ';
     const symbol = `${ticker}.${exchange}`;
+    const classified = classifySupportedSymbol(symbol);
+    if (!classified) continue;
     if (seen.has(symbol)) continue;
     seen.add(symbol);
 
@@ -279,7 +273,7 @@ export function parseTencentSearchResponse(text: string, limit = 10): TickerSear
       ticker,
       name: name || symbol,
       exchange,
-      assetType: isIndex ? 'INDEX' : isFund ? 'FUND' : 'STOCK',
+      assetType: classified,
       source: 'tencent',
     });
     if (results.length >= limit) break;

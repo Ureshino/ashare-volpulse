@@ -4,5 +4,6 @@ export * from './tencentProvider';
 export * from './sinaProvider';
 export * from './eastmoneyProvider';
 export * from './hithinkProvider';
+export * from './customHttpProvider';
 export * from './klineProvider';
 export * from './klineCacheService';

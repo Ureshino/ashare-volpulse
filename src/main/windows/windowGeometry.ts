@@ -1,5 +1,6 @@
 import {
   DEFAULT_HUD_OPACITY,
+  DEFAULT_UI_ZOOM_FACTOR,
   HUD_DEFAULT_HEIGHT,
   HUD_DEFAULT_WIDTH,
   HUD_MAX_HEIGHT,
@@ -10,6 +11,7 @@ import {
   HUD_MIN_WIDTH,
   MAX_HUD_OPACITY,
   MIN_HUD_OPACITY,
+  clampUiZoomFactor,
 } from '../../shared/constants';
 import type { HudMode, WindowPosition, WindowSize } from '../../shared/types';
 
@@ -25,11 +27,13 @@ export interface Size {
   height: number;
 }
 
-/** 将标准模式 HUD 尺寸钳制在 [MIN, MAX]（及可选目标工作区宽高）内，非法或空值回退默认尺寸 */
+/** 将标准模式 HUD 尺寸钳制在当前缩放倍率对应的 [MIN, MAX]（及可选目标工作区宽高）内，非法或空值回退默认尺寸 */
 export function clampHudStandardSize(
   size: Size | WindowSize | null | undefined,
-  workArea?: Rect
+  workArea?: Rect,
+  zoomFactor = DEFAULT_UI_ZOOM_FACTOR
 ): Size {
+  const z = clampUiZoomFactor(zoomFactor);
   const rawW =
     size && typeof size.width === 'number' && Number.isFinite(size.width) && size.width > 0
       ? size.width
@@ -39,10 +43,15 @@ export function clampHudStandardSize(
       ? size.height
       : HUD_DEFAULT_HEIGHT;
 
-  const maxW = workArea ? Math.min(HUD_MAX_WIDTH, Math.max(1, Math.round(workArea.width))) : HUD_MAX_WIDTH;
-  const maxH = workArea ? Math.min(HUD_MAX_HEIGHT, Math.max(1, Math.round(workArea.height))) : HUD_MAX_HEIGHT;
-  const minW = Math.min(HUD_MIN_WIDTH, maxW);
-  const minH = Math.min(HUD_MIN_HEIGHT, maxH);
+  const scaledMinW = Math.round(HUD_MIN_WIDTH * z);
+  const scaledMinH = Math.round(HUD_MIN_HEIGHT * z);
+  const scaledMaxW = Math.round(HUD_MAX_WIDTH * z);
+  const scaledMaxH = Math.round(HUD_MAX_HEIGHT * z);
+
+  const maxW = workArea ? Math.min(scaledMaxW, Math.max(1, Math.round(workArea.width))) : scaledMaxW;
+  const maxH = workArea ? Math.min(scaledMaxH, Math.max(1, Math.round(workArea.height))) : scaledMaxH;
+  const minW = Math.min(scaledMinW, maxW);
+  const minH = Math.min(scaledMinH, maxH);
 
   return {
     width: Math.round(clamp(rawW, minW, maxW)),
@@ -50,25 +59,118 @@ export function clampHudStandardSize(
   };
 }
 
-/** 按展示模式返回 HUD 窗口目标尺寸（极简模式固定紧凑尺寸，标准模式恢复已保存尺寸并钳制） */
-export function getHudSizeForMode(mode: HudMode, savedStandardSize?: Size | null): Size {
-  return mode === 'minimal'
-    ? { width: HUD_MINIMAL_WIDTH, height: HUD_MINIMAL_HEIGHT }
-    : clampHudStandardSize(savedStandardSize);
+/** 按展示模式与界面缩放倍率返回 HUD 窗口目标尺寸（极简模式随倍率等比联动尺寸，标准模式恢复已保存尺寸并钳制） */
+export function getHudSizeForMode(
+  mode: HudMode,
+  savedStandardSize?: Size | null,
+  zoomFactor = DEFAULT_UI_ZOOM_FACTOR
+): Size {
+  if (mode === 'minimal') {
+    return getHudMinSizeForMode('minimal', zoomFactor);
+  }
+  return clampHudStandardSize(savedStandardSize, undefined, zoomFactor);
 }
 
-/** 按展示模式返回 HUD 窗口最小允许尺寸 */
-export function getHudMinSizeForMode(mode: HudMode): Size {
+/** 按展示模式与界面缩放倍率返回 HUD 窗口最小允许尺寸 */
+export function getHudMinSizeForMode(
+  mode: HudMode,
+  zoomFactor = DEFAULT_UI_ZOOM_FACTOR
+): Size {
+  const z = clampUiZoomFactor(zoomFactor);
   return mode === 'minimal'
-    ? { width: HUD_MINIMAL_WIDTH, height: HUD_MINIMAL_HEIGHT }
-    : { width: HUD_MIN_WIDTH, height: HUD_MIN_HEIGHT };
+    ? { width: Math.round(HUD_MINIMAL_WIDTH * z), height: Math.round(HUD_MINIMAL_HEIGHT * z) }
+    : { width: Math.round(HUD_MIN_WIDTH * z), height: Math.round(HUD_MIN_HEIGHT * z) };
 }
 
-/** 按展示模式返回 HUD 窗口最大允许尺寸 */
-export function getHudMaxSizeForMode(mode: HudMode): Size {
+/** 按展示模式与界面缩放倍率返回 HUD 窗口最大允许尺寸 */
+export function getHudMaxSizeForMode(
+  mode: HudMode,
+  zoomFactor = DEFAULT_UI_ZOOM_FACTOR
+): Size {
+  const z = clampUiZoomFactor(zoomFactor);
   return mode === 'minimal'
-    ? { width: HUD_MINIMAL_WIDTH, height: HUD_MINIMAL_HEIGHT }
-    : { width: HUD_MAX_WIDTH, height: HUD_MAX_HEIGHT };
+    ? { width: Math.round(HUD_MINIMAL_WIDTH * z), height: Math.round(HUD_MINIMAL_HEIGHT * z) }
+    : { width: Math.round(HUD_MAX_WIDTH * z), height: Math.round(HUD_MAX_HEIGHT * z) };
+}
+
+export interface ZoomAdjustedHudBoundsResult {
+  nextBounds: Rect;
+  shouldResize: boolean;
+  minSize: Size;
+  maxSize: Size;
+}
+
+/**
+ * 计算界面缩放倍率变更后 HUD 窗体的目标边界与新约束：
+ * - 极简模式：按 round(320*z) × round(212*z)（受工作区钳制）沿原有左/右边缘对齐联动尺寸，避免裁切 3 条自选股
+ * - 标准模式：默认尊重当前窗口大小不强行改写，仅当当前窗口超出新倍率下的合法 [min, max] 范围时才最小干预调整
+ */
+export function computeZoomAdjustedHudBounds(
+  mode: HudMode,
+  currentBounds: Rect,
+  zoomFactor: number,
+  workAreas: readonly Rect[],
+  primaryWorkArea: Rect
+): ZoomAdjustedHudBoundsResult {
+  const z = clampUiZoomFactor(zoomFactor);
+  const areas = workAreas.length > 0 ? workAreas : [primaryWorkArea];
+  const minSize = getHudMinSizeForMode(mode, z);
+  const maxSize = getHudMaxSizeForMode(mode, z);
+
+  if (mode === 'minimal') {
+    const nextBounds = computeResizedHudBounds(currentBounds, minSize, areas, primaryWorkArea);
+    const shouldResize =
+      nextBounds.width !== currentBounds.width ||
+      nextBounds.height !== currentBounds.height ||
+      nextBounds.x !== currentBounds.x ||
+      nextBounds.y !== currentBounds.y;
+    return {
+      nextBounds,
+      shouldResize,
+      minSize: {
+        width: Math.min(minSize.width, nextBounds.width),
+        height: Math.min(minSize.height, nextBounds.height),
+      },
+      maxSize: {
+        width: Math.min(maxSize.width, nextBounds.width),
+        height: Math.min(maxSize.height, nextBounds.height),
+      },
+    };
+  }
+
+  const wa = findTargetWorkArea(currentBounds, areas, primaryWorkArea);
+  const effectiveMaxW = Math.min(maxSize.width, Math.max(1, Math.round(wa.width)));
+  const effectiveMaxH = Math.min(maxSize.height, Math.max(1, Math.round(wa.height)));
+  const effectiveMinW = Math.min(minSize.width, effectiveMaxW);
+  const effectiveMinH = Math.min(minSize.height, effectiveMaxH);
+
+  const clampedWidth = Math.round(clamp(currentBounds.width, effectiveMinW, effectiveMaxW));
+  const clampedHeight = Math.round(clamp(currentBounds.height, effectiveMinH, effectiveMaxH));
+
+  if (clampedWidth === currentBounds.width && clampedHeight === currentBounds.height) {
+    return {
+      nextBounds: { ...currentBounds },
+      shouldResize: false,
+      minSize: { width: effectiveMinW, height: effectiveMinH },
+      maxSize: { width: effectiveMaxW, height: effectiveMaxH },
+    };
+  }
+
+  const nextBounds = computeResizedHudBounds(
+    currentBounds,
+    { width: clampedWidth, height: clampedHeight },
+    areas,
+    primaryWorkArea
+  );
+  return {
+    nextBounds,
+    shouldResize: true,
+    minSize: {
+      width: Math.min(effectiveMinW, nextBounds.width),
+      height: Math.min(effectiveMinH, nextBounds.height),
+    },
+    maxSize: { width: effectiveMaxW, height: effectiveMaxH },
+  };
 }
 
 /** 将 HUD 透明度钳制在 [0.3, 1.0]，非法值回退默认值 */

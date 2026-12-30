@@ -7,10 +7,13 @@ import {
   formatSignedTurnover,
   formatSlopeTrend,
   formatTurnover,
+  formatVolumePriceQuadrant,
   formatVolumeState,
   getSignedToneClass,
   getSignedToneColor,
+  resolveSymbolStatusBadge,
 } from '../../src/renderer/src/utils/format';
+import type { SymbolEnergySnapshot } from '../../src/shared/types';
 
 describe('renderer format utils', () => {
   it('formats turnover, signed metrics, phase/volume labels, and Asia/Shanghai clock time', () => {
@@ -86,6 +89,135 @@ describe('renderer format utils', () => {
       tone: 'flat',
     });
   });
-});
 
-describe('volume quadrant labels', () => { it('uses directional labels and strong tones', () => { expect(formatVolumeState('EXPANDING', 1)).toEqual({ label: '放量上涨', tone: 'strong-up' }); expect(formatVolumeState('EXPANDING', -1)).toEqual({ label: '放量下跌', tone: 'strong-down' }); expect(formatVolumeState('SHRINKING', -1)).toEqual({ label: '缩量下跌', tone: 'down' }); }); });
+  it('maps volume-price quadrants with A-share red/green hierarchy and resolves symbol status badges with stale/degraded priority', () => {
+    expect(formatVolumePriceQuadrant('EXPANDING_UP')).toMatchObject({
+      label: '放量上涨',
+      badgeClass: 'badge-vp-expanding-up',
+      textColor: '#ffffff',
+    });
+    expect(formatVolumePriceQuadrant('EXPANDING_DOWN')).toMatchObject({
+      label: '放量下跌',
+      badgeClass: 'badge-vp-expanding-down',
+      textColor: '#ffffff',
+    });
+    expect(formatVolumePriceQuadrant('SHRINKING_UP')).toMatchObject({
+      label: '缩量上涨',
+      badgeClass: 'badge-vp-shrinking-up',
+    });
+    expect(formatVolumePriceQuadrant('SHRINKING_DOWN')).toMatchObject({
+      label: '缩量下跌',
+      badgeClass: 'badge-vp-shrinking-down',
+    });
+
+    const baseSnap: SymbolEnergySnapshot = {
+      symbol: '300750.SZ',
+      name: '宁德时代',
+      isIndex: false,
+      quote: {
+        symbol: '300750.SZ',
+        name: '宁德时代',
+        price: 210,
+        prevClose: 200,
+        open: 202,
+        high: 212,
+        low: 201,
+        changeAmt: 10,
+        changePct: 5.0,
+        volumeShares: 1_000_000,
+        turnover: 2.1e9,
+        tradeDate: '2026-11-25',
+        timestampMs: Date.now(),
+        source: 'tencent',
+      },
+      metrics: {
+        minuteIndex: 60,
+        elapsedSeconds: 30,
+        todayCumTurnover: 2.1e9,
+        prevAlignedCumTurnover: 1.5e9,
+        cumDiff: 0.6e9,
+        cumRatio: 0.4,
+        cumRatioPct: 40,
+        predictedFullDayTurnover: null,
+        volumeState: 'EXPANDING',
+        slope: 1.2,
+        windowMultiple: 1.4,
+        windowDeviationPct: 40,
+        slopeWindow: 5,
+      },
+      auctionTurnover: null,
+      prevAuctionTurnover: null,
+      prevFullDayTurnover: null,
+      todaySeries: [],
+      prevSeries: [],
+      degraded: false,
+      degradedReason: null,
+    };
+
+    // 正常四象限
+    expect(resolveSymbolStatusBadge(baseSnap)).toEqual({
+      label: '放量上涨',
+      badgeClass: 'badge-vp-expanding-up',
+      quadrant: 'EXPANDING_UP',
+    });
+
+    // 全局陈旧优先于降级与四象限
+    expect(
+      resolveSymbolStatusBadge({ ...baseSnap, degraded: true }, { stale: true })
+    ).toMatchObject({
+      label: '陈旧',
+      badgeClass: 'badge-warn',
+      quadrant: null,
+    });
+
+    // 标的降级显示「降级」，不显示四象限
+    expect(
+      resolveSymbolStatusBadge({
+        ...baseSnap,
+        degraded: true,
+        degradedReason: 'MISSING_MINUTES',
+      })
+    ).toEqual({
+      label: '降级',
+      badgeClass: 'badge-warn',
+      quadrant: null,
+      title: 'MISSING_MINUTES',
+    });
+
+    // 平盘涨跌幅（+0.1%）回退为两字量能徽章「放量」
+    expect(
+      resolveSymbolStatusBadge({
+        ...baseSnap,
+        quote: { ...baseSnap.quote!, changePct: 0.1 },
+      })
+    ).toEqual({
+      label: '放量',
+      badgeClass: 'badge-up',
+      quadrant: null,
+    });
+
+    // 平量回退「平量」
+    expect(
+      resolveSymbolStatusBadge({
+        ...baseSnap,
+        metrics: { ...baseSnap.metrics!, volumeState: 'FLAT' },
+      })
+    ).toEqual({
+      label: '平量',
+      badgeClass: 'badge-flat',
+      quadrant: null,
+    });
+
+    // 现价无效（<= 0）时不显示四象限，回退两字量能徽章
+    expect(
+      resolveSymbolStatusBadge({
+        ...baseSnap,
+        quote: { ...baseSnap.quote!, price: 0 },
+      })
+    ).toEqual({
+      label: '放量',
+      badgeClass: 'badge-up',
+      quadrant: null,
+    });
+  });
+});

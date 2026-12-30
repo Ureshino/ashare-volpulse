@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   resolveSymbolChangePct,
+  resolveSymbolPrevClose,
   resolveSymbolTurnover,
 } from '../../src/shared/snapshotView';
 import type { IntradayBarRow, SymbolEnergySnapshot } from '../../src/shared/types';
@@ -106,5 +107,38 @@ describe('renderer format helpers (REPLAY & LIVE fallback)', () => {
       prevSeries: [],
     });
     expect(resolveSymbolChangePct(missingPrev)).toBeNull();
+    expect(resolveSymbolPrevClose(missingPrev)).toBeNull();
+
+    // 昨日分时仅有盘中残缺末点（缺少 minuteIndex === 239）时，绝不冒充昨收
+    const incompletePrev = makeSnapshot({
+      todaySeries: [makeBar(239, 3366, 7718.6e8)],
+      prevSeries: [makeBar(119, 3280, 4000e8), makeBar(238, 3300, 7300e8)],
+    });
+    expect(resolveSymbolPrevClose(incompletePrev)).toBeNull();
+    expect(resolveSymbolChangePct(incompletePrev)).toBeNull();
+
+    // 实时快照若 prevClose <= 0 且无昨日收盘分钟，同样返回 null（不采信虚假 0% 涨跌幅）
+    const invalidQuotePrevClose = makeSnapshot({
+      quote: {
+        symbol: '000001.SH',
+        name: '上证指数',
+        price: 3366,
+        prevClose: 0,
+        open: 3350,
+        high: 3370,
+        low: 3340,
+        changeAmt: 0,
+        changePct: 0,
+        volumeShares: 1e9,
+        turnover: 5123.4e8,
+        tradeDate: '2026-11-25',
+        timestampMs: Date.now(),
+        source: 'tencent',
+      },
+      todaySeries: [makeBar(10, 3366, 5123.4e8)],
+      prevSeries: [makeBar(238, 3300, 7300e8)],
+    });
+    expect(resolveSymbolPrevClose(invalidQuotePrevClose)).toBeNull();
+    expect(resolveSymbolChangePct(invalidQuotePrevClose)).toBeNull();
   });
 });

@@ -1,5 +1,9 @@
 import { getShanghaiParts } from '../../core/tradingClock';
-import { isExchangeFundSymbol, MONITORED_INDEX_NAMES } from '../../shared/constants';
+import {
+  classifySupportedSymbol,
+  isExchangeFundSymbol,
+  MONITORED_INDEX_NAMES,
+} from '../../shared/constants';
 import type {
   IntradayDayData,
   ProviderHealthStatus,
@@ -26,6 +30,18 @@ import {
 const DEFAULT_HITHINK_BASE_URL = 'https://fuyao.aicubes.cn';
 const HITHINK_MAX_RETRIES = 3;
 const HITHINK_INITIAL_BACKOFF_MS = 500;
+const HITHINK_SEARCH_ASSET_TYPES = 'a-share,a-share-index,fund-etf,fund-lof';
+const HITHINK_SUPPORTED_ASSET_TYPES = new Set([
+  'a-share',
+  'a-share-index',
+  'fund-etf',
+  'fund-lof',
+  'stock',
+  'index',
+  'fund',
+  'etf',
+  'lof',
+]);
 
 export interface HithinkProviderOptions {
   secretStore: Pick<SecretStore, 'getApiKey'>;
@@ -59,6 +75,7 @@ interface HithinkSearchData {
     name?: string;
     exchange?: string;
     asset_type?: string;
+    currency?: string;
   }>;
 }
 
@@ -68,9 +85,13 @@ interface HithinkSnapshotItem {
   price_change_ratio_pct?: number | string;
   price_change?: number | string;
   prev_close?: number | string;
+  prev_price?: number | string;
   open?: number | string;
+  open_price?: number | string;
   high?: number | string;
+  high_price?: number | string;
   low?: number | string;
+  low_price?: number | string;
   volume?: number | string;
   turnover?: number | string;
   timestamp?: number | string;
@@ -115,7 +136,7 @@ export function parseHithinkTradingDays(data: unknown): TradingDayRow[] {
   return result;
 }
 
-/** 解析同花顺标的搜索 data.item[] */
+/** 解析同花顺标的搜索 data.item[]（严格过滤仅保留人民币沪深 A 股、指数与场内 ETF/LOF） */
 export function parseHithinkSearchResults(data: unknown, limit = 10): TickerSearchResult[] {
   const items = (data as HithinkSearchData)?.item;
   if (!Array.isArray(items)) return [];
@@ -128,25 +149,24 @@ export function parseHithinkSearchResults(data: unknown, limit = 10): TickerSear
     const match = rawCode.match(/^(\d{6})\.(SH|SZ)$/);
     if (!match) continue;
     if (seen.has(rawCode)) continue;
+
+    // 排除非人民币计价标的（如美元/港元计价的沪深 B 股）
+    const currency = String(item.currency ?? '').trim().toUpperCase();
+    if (currency && currency !== 'CNY') continue;
+
+    const assetRaw = String(item.asset_type ?? '').trim().toLowerCase();
+    if (assetRaw && !HITHINK_SUPPORTED_ASSET_TYPES.has(assetRaw)) continue;
+
+    const classified = classifySupportedSymbol(rawCode);
+    if (!classified) continue;
+
     seen.add(rawCode);
-
-    const assetRaw = String(item.asset_type ?? '').toLowerCase();
-    const assetType: 'STOCK' | 'INDEX' | 'FUND' =
-      assetRaw.includes('index') || isIndexThscode(rawCode)
-        ? 'INDEX'
-        : assetRaw.includes('fund') ||
-            assetRaw.includes('etf') ||
-            assetRaw.includes('lof') ||
-            isExchangeFundSymbol(rawCode)
-          ? 'FUND'
-          : 'STOCK';
-
     results.push({
       symbol: rawCode,
       ticker: match[1],
       name: String(item.name ?? '').trim() || rawCode,
       exchange: match[2] as 'SH' | 'SZ',
-      assetType,
+      assetType: classified,
       source: 'hithink',
     });
     if (results.length >= limit) break;
@@ -182,7 +202,7 @@ export function parseHithinkSnapshotData(
     if (!Number.isFinite(price) || !Number.isFinite(turnover) || turnover < 0) continue;
 
     const changePct = parseStrictFiniteNumber(item.price_change_ratio_pct);
-    const prevCloseRaw = parseStrictFiniteNumber(item.prev_close);
+    const prevCloseRaw = parseStrictFiniteNumber(item.prev_close ?? item.prev_price);
     const prevClose =
       Number.isFinite(prevCloseRaw) && prevCloseRaw > 0
         ? prevCloseRaw
@@ -197,9 +217,9 @@ export function parseHithinkSnapshotData(
         : 0;
 
     const volumeShares = parseStrictFiniteNumber(item.volume);
-    const openVal = parseStrictFiniteNumber(item.open);
-    const highVal = parseStrictFiniteNumber(item.high);
-    const lowVal = parseStrictFiniteNumber(item.low);
+    const openVal = parseStrictFiniteNumber(item.open ?? item.open_price);
+    const highVal = parseStrictFiniteNumber(item.high ?? item.high_price);
+    const lowVal = parseStrictFiniteNumber(item.low ?? item.low_price);
     const timestampMs = parseHithinkTimestampMs(item.timestamp, batchTs);
     const { dateStr: tradeDate } = getShanghaiParts(timestampMs);
 
@@ -342,7 +362,7 @@ export class HithinkProvider implements MarketDataProvider {
     if (!trimmed) return [];
 
     const data = await this.requestJson<HithinkSearchData>(
-      `/api/meta/tickers/search?q=${encodeURIComponent(trimmed)}&limit=${limit}`
+      `/api/meta/tickers/search?q=${encodeURIComponent(trimmed)}&asset_type=${encodeURIComponent(HITHINK_SEARCH_ASSET_TYPES)}&limit=${limit}`
     );
     return parseHithinkSearchResults(data, limit);
   }
@@ -353,7 +373,8 @@ export class HithinkProvider implements MarketDataProvider {
   ): Promise<Map<string, QuoteSnapshot>> {
     const unique = [...new Set(symbols.map((s) => s.trim().toUpperCase()).filter(Boolean))];
     const indexSymbols = unique.filter((s) => isIndexThscode(s));
-    const stockSymbols = unique.filter((s) => !isIndexThscode(s));
+    const fundSymbols = unique.filter((s) => !isIndexThscode(s) && isExchangeFundSymbol(s));
+    const stockSymbols = unique.filter((s) => !isIndexThscode(s) && !isExchangeFundSymbol(s));
 
     const merged = new Map<string, QuoteSnapshot>();
     const fallbackNow = this.nowFn();
@@ -378,7 +399,36 @@ export class HithinkProvider implements MarketDataProvider {
       }
     }
 
+    // 场内 ETF/LOF 必须逐标调用 /api/fund/market/snapshot?thscode=...，单只不支持或失败不阻断同批次指数/A 股快照
+    let lastFundError: ProviderRequestError | null = null;
+    for (const fundSym of fundSymbols) {
+      try {
+        const data = await this.requestJson<HithinkSnapshotData>(
+          `/api/fund/market/snapshot?thscode=${encodeURIComponent(fundSym)}`
+        );
+        for (const [sym, snap] of parseHithinkSnapshotData(data, fallbackNow, nameLookup)) {
+          merged.set(sym, snap);
+        }
+      } catch (err) {
+        const providerErr =
+          err instanceof ProviderRequestError
+            ? err
+            : new ProviderRequestError({
+                provider: this.id,
+                message: err instanceof Error ? err.message : String(err),
+                retryable: false,
+              });
+        lastFundError = providerErr;
+        if (providerErr.rateLimited) {
+          break;
+        }
+      }
+    }
+
     if (merged.size === 0 && unique.length > 0) {
+      if (lastFundError) {
+        throw lastFundError;
+      }
       throw new ProviderRequestError({
         provider: this.id,
         message: 'Empty snapshot payload returned',

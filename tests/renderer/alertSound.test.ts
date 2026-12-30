@@ -3,6 +3,7 @@ import {
   ALERT_TONE_PATTERNS,
   playAlertSound,
   resetAudioContextForTest,
+  resolveAlertSoundPattern,
 } from '../../src/renderer/src/audio/alertSound';
 
 interface FakeOscillator {
@@ -93,14 +94,6 @@ describe('alertSound (Web Audio)', () => {
     expect(oscillators).toHaveLength(ALERT_TONE_PATTERNS.SHRINK.length);
     expect(oscillators.map((o) => o.frequencies[0])).toEqual([440, 293.66]);
     expect(oscillators.map((o) => o.type)).toEqual(['sine', 'sine']);
-
-    // 回踩到位使用独立的两段缓升音色，不能复用放量/缩量音
-    oscillators.length = 0;
-    const pullbackOk = await playAlertSound('PULLBACK', false);
-    expect(pullbackOk).toBe(true);
-    expect(oscillators).toHaveLength(ALERT_TONE_PATTERNS.PULLBACK.length);
-    expect(oscillators.map((o) => o.frequencies[0])).toEqual([659.25, 783.99]);
-    expect(oscillators.map((o) => o.type)).toEqual(['sine', 'sine']);
   });
 
   it('degrades gracefully when AudioContext is unavailable or resume hangs', async () => {
@@ -113,5 +106,66 @@ describe('alertSound (Web Audio)', () => {
     const pending = playAlertSound('SHRINK', false);
     await vi.advanceTimersByTimeAsync(600);
     expect(await pending).toBe(false);
+  });
+
+  it('plays distinct threshold alert tones (THRESHOLD_UP / THRESHOLD_DOWN) separated from SURGE/SHRINK', async () => {
+    const { oscillators } = installFakeAudioContext('running');
+
+    expect(
+      resolveAlertSoundPattern({
+        eventType: 'MARKET_MILESTONE',
+        direction: null,
+        thresholdMeta: {
+          ruleType: 'MARKET_MILESTONE',
+          thresholdValue: 1e12,
+          actualValue: 1.01e12,
+          unit: 'CNY',
+          tone: 'up',
+        },
+      })
+    ).toBe('THRESHOLD_UP');
+    expect(
+      resolveAlertSoundPattern({
+        eventType: 'PRICE_BELOW',
+        direction: null,
+        thresholdMeta: {
+          ruleType: 'PRICE_BELOW',
+          thresholdValue: 100,
+          actualValue: 99,
+          unit: 'PRICE',
+          tone: 'down',
+        },
+      })
+    ).toBe('THRESHOLD_DOWN');
+
+    const upPlayed = await playAlertSound(
+      { eventType: 'PRICE_ABOVE', direction: null, thresholdMeta: null },
+      false
+    );
+    expect(upPlayed).toBe(true);
+    expect(oscillators.map((o) => o.frequencies[0])).toEqual(
+      ALERT_TONE_PATTERNS.THRESHOLD_UP.map((s) => s.frequency)
+    );
+    expect(oscillators.map((o) => o.frequencies[0])).not.toEqual(
+      ALERT_TONE_PATTERNS.SURGE.map((s) => s.frequency)
+    );
+
+    oscillators.length = 0;
+    const downPlayed = await playAlertSound(
+      { eventType: 'CHANGE_PCT_BELOW', direction: null, thresholdMeta: null },
+      false
+    );
+    expect(downPlayed).toBe(true);
+    expect(oscillators.map((o) => o.frequencies[0])).toEqual(
+      ALERT_TONE_PATTERNS.THRESHOLD_DOWN.map((s) => s.frequency)
+    );
+    expect(oscillators.map((o) => o.frequencies[0])).not.toEqual(
+      ALERT_TONE_PATTERNS.SHRINK.map((s) => s.frequency)
+    );
+
+    // 静音时不发声
+    oscillators.length = 0;
+    expect(await playAlertSound('THRESHOLD_UP', true)).toBe(false);
+    expect(oscillators).toHaveLength(0);
   });
 });

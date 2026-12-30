@@ -11,6 +11,7 @@ import {
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 import { buildEnergyChartDataset } from '../../../shared/chartData';
+import type { SanitizedPluginSymbolOverlay } from '../../../shared/pluginTypes';
 import type { AlertEventRow, MarketDashboardState } from '../../../shared/types';
 import { buildEnergyChartOption } from './chartOption';
 
@@ -33,32 +34,82 @@ export interface EnergyDualChartProps {
   market: MarketDashboardState | null;
   symbol: string;
   alerts: readonly AlertEventRow[];
+  pluginOverlay?: SanitizedPluginSymbolOverlay | null;
   slopeWindow?: number;
+  expandThresholdPct?: number;
+  shrinkThresholdPct?: number;
+  uiZoomFactor?: number;
 }
 
-export function EnergyDualChart({ market, symbol, alerts, slopeWindow }: EnergyDualChartProps) {
+function getCurrentDevicePixelRatio(): number {
+  if (typeof window === 'undefined') return 1;
+  const dpr = window.devicePixelRatio;
+  return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+}
+
+export function EnergyDualChart({
+  market,
+  symbol,
+  alerts,
+  pluginOverlay,
+  slopeWindow,
+  expandThresholdPct,
+  shrinkThresholdPct,
+  uiZoomFactor,
+}: EnergyDualChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const initDprRef = useRef<number>(getCurrentDevicePixelRatio());
 
   const dataset = useMemo(
-    () => buildEnergyChartDataset({ market, symbol, alerts, slopeWindow }),
-    [market, symbol, alerts, slopeWindow]
+    () =>
+      buildEnergyChartDataset({
+        market,
+        symbol,
+        alerts,
+        pluginOverlay,
+        slopeWindow,
+        expandThresholdPct,
+        shrinkThresholdPct,
+      }),
+    [market, symbol, alerts, pluginOverlay, slopeWindow, expandThresholdPct, shrinkThresholdPct]
   );
+  const datasetRef = useRef(dataset);
+  datasetRef.current = dataset;
 
-  // 初始化单个 ECharts 实例并在卸载时销毁，避免高频更新产生实例泄漏
+  const initChartInstance = (el: HTMLDivElement): echarts.ECharts => {
+    const dpr = getCurrentDevicePixelRatio();
+    initDprRef.current = dpr;
+    const instance = echarts.init(el, undefined, {
+      renderer: 'canvas',
+      devicePixelRatio: dpr,
+    });
+    chartRef.current = instance;
+    return instance;
+  };
+
+  // 初始化单个 ECharts 实例并在卸载时销毁，避免高频更新产生实例泄漏（首次渲染由下方 [dataset] effect 统一 setOption，避免双次构图）
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
-    const instance = echarts.init(el, undefined, { renderer: 'canvas' });
-    chartRef.current = instance;
+    initChartInstance(el);
 
     let resizeRaf = 0;
     const observer = new ResizeObserver(() => {
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       resizeRaf = requestAnimationFrame(() => {
-        if (chartRef.current && !chartRef.current.isDisposed()) {
-          chartRef.current.resize();
+        const current = chartRef.current;
+        if (!current || current.isDisposed()) return;
+        const latestDpr = getCurrentDevicePixelRatio();
+        if (Math.abs(latestDpr - initDprRef.current) > 0.01) {
+          current.dispose();
+          const rebuilt = initChartInstance(el);
+          rebuilt.setOption(buildEnergyChartOption(datasetRef.current), {
+            notMerge: true,
+          });
+        } else {
+          current.resize();
         }
       });
     });
@@ -67,10 +118,42 @@ export function EnergyDualChart({ market, symbol, alerts, slopeWindow }: EnergyD
     return () => {
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       observer.disconnect();
-      instance.dispose();
+      if (chartRef.current && !chartRef.current.isDisposed()) {
+        chartRef.current.dispose();
+      }
       chartRef.current = null;
     };
   }, []);
+
+  // 界面缩放倍率变更后等待 Chromium 更新布局与 DPR，按需重建 Canvas 确保线条与刻度锐利
+  useEffect(() => {
+    if (uiZoomFactor === undefined) return;
+    const el = containerRef.current;
+    if (!el) return;
+
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        const current = chartRef.current;
+        if (!current || current.isDisposed()) return;
+        const latestDpr = getCurrentDevicePixelRatio();
+        if (Math.abs(latestDpr - initDprRef.current) > 0.01) {
+          current.dispose();
+          const rebuilt = initChartInstance(el);
+          rebuilt.setOption(buildEnergyChartOption(datasetRef.current), {
+            notMerge: true,
+          });
+        } else {
+          current.resize();
+        }
+      });
+    });
+
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
+  }, [uiZoomFactor]);
 
   // 增量更新 Option，无闪烁复用实例（同步渲染确保切页签/跳转个股 0ms 出图）
   useEffect(() => {

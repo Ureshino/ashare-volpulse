@@ -1,17 +1,24 @@
 import {
   AlertEngine,
+  DEFAULT_BASELINE_MODE,
   DEFAULT_ENERGY_CONFIG,
   aggregateMarketTotalAuction,
   aggregateMarketTotalSeries,
   aggregateMarketTotalSnapshot,
+  createBaselineMeta,
   evaluateEnergy,
+  formatBaselineCopy,
   getPrevTradingDate,
   minuteIndexToLabel,
   resolveAlertConfig,
+  resolvePrevClose,
   shanghaiToTimestampMs,
   type AlertRuleConfig,
+  type BaselineMode,
+  type CybScopeGroup,
   type EnergyEngineConfig,
   type IntradayPredictionProfile,
+  type MultiDayBaselineResult,
   type SymbolAlertOverride,
 } from '../../core';
 import {
@@ -29,14 +36,20 @@ import {
   type CoreIndexSymbol,
   type OptionalIndexSymbol,
 } from '../../shared/constants';
-import { hasCybCrossSourceMismatch, toAggregatorBars } from '../../shared/seriesGuards';
+import {
+  hasCybCrossSourceMismatch,
+  hasSeriesGap,
+  resolveActiveCybScopeGroup,
+  toAggregatorBars,
+} from '../../shared/seriesGuards';
 import type {
-  AlertDirection,
   AlertDispatchPayload,
+  AlertEventInput,
   AlertEventRow,
   IntradayBarRow,
   MarketDashboardState,
   MarketPhaseType,
+  MarketTotalBarPoint,
   MarketTotalState,
   ProviderId,
   QuoteSnapshot,
@@ -46,10 +59,14 @@ import type {
 } from '../../shared/types';
 import type { AppDatabase } from '../storage/database';
 import {
+  loadMarketTotalMultiDayBaseline,
+  loadSymbolMultiDayBaseline,
+} from '../storage/baselineLoader';
+import {
   loadMarketTotalPredictionProfile,
   loadSymbolPredictionProfile,
 } from '../storage/predictionProfileLoader';
-import { evaluateEtfTSignal, calculateEtfTNetReturn, summarizeEtfTTrades, type EtfTSignal, type EtfTTrade } from '../../core/etfTStrategy';
+import { parseWatchlistAlertOverride } from '../storage/watchlistService';
 
 const TOTAL_MINUTE_BARS = 240;
 const TOTAL_REPLAY_STEPS = 241; // 0 = 09:25 集合竞价，1..240 = minuteIndex 0..239
@@ -66,6 +83,7 @@ export interface DayReplayEngineOptions {
   tradeDate?: string | null;
   /** 每步推进间隔（毫秒），默认 120ms */
   stepIntervalMs?: number;
+  baselineMode?: BaselineMode;
   energyConfig?: Partial<EnergyEngineConfig>;
   alertConfig?: Partial<AlertRuleConfig>;
   enabledCoreIndices?: readonly CoreIndexSymbol[];
@@ -73,7 +91,6 @@ export interface DayReplayEngineOptions {
   onStateUpdate?: (state: MarketDashboardState) => void;
   /** 回放产生的告警（严格内存态，不写实盘 alert_events，不弹系统通知） */
   onReplayAlert?: (payload: AlertDispatchPayload) => void;
-  onStrategySignal?: (signal: EtfTSignal) => void;
 }
 
 export interface ReplayStepResult {
@@ -98,35 +115,6 @@ export interface ReplayFullRunSummary {
   degradedStepsCount: number;
 }
 
-function parseWatchlistOverride(item: WatchlistItemRow): SymbolAlertOverride {
-  const base: Partial<AlertRuleConfig> = { enabled: item.alertEnabled };
-  if (!item.customThresholdsJson) return base;
-  try {
-    const parsed = JSON.parse(item.customThresholdsJson) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return base;
-    const out: Record<string, unknown> = { ...base };
-    for (const key of [
-      'surgeSlopeThreshold',
-      'surgeMultipleThreshold',
-      'shrinkSlopeThreshold',
-      'shrinkMultipleThreshold',
-      'cooldownMinutes',
-      'coldStartMinutes',
-      'slopeWindow',
-    ] as const) {
-      if (typeof parsed[key] === 'number' && Number.isFinite(parsed[key])) {
-        out[key] = parsed[key];
-      }
-    }
-    if (parsed.matchMode === 'AND' || parsed.matchMode === 'OR') {
-      out.matchMode = parsed.matchMode;
-    }
-    return out as SymbolAlertOverride;
-  } catch {
-    return base;
-  }
-}
-
 function toProviderId(raw: string | undefined): ProviderId | null {
   if (raw === 'tencent' || raw === 'sina' || raw === 'eastmoney' || raw === 'hithink') {
     return raw;
@@ -138,6 +126,28 @@ function minuteIndexToTimestampMs(tradeDate: string, minuteIndex: number): numbe
   const label = minuteIndexToLabel(minuteIndex);
   const [hh, mm] = label.split(':').map(Number);
   return shanghaiToTimestampMs(tradeDate, hh, mm, 59);
+}
+
+/**
+ * 解析给定交易日对应的上一对比交易日：
+ * - 若权威交易日历（trading_days）已覆盖 tradeDate，严格采信日历上一开市日；
+ * - 若权威日历缺失或滞后于本地录制日期（如仅靠公开 5 日分时补齐），取日历候选与本地最近已录制早于 tradeDate 日期中的较新者。
+ */
+export function resolvePrevReplayTradeDate(
+  tradeDate: string,
+  availableDates: readonly string[],
+  openDays: ReadonlySet<string>
+): string | null {
+  const sortedDesc = [...availableDates].sort((a, b) => b.localeCompare(a));
+  const recordedPrev = sortedDesc.find((d) => d < tradeDate) ?? null;
+  const calendarPrev = getPrevTradingDate(tradeDate, openDays);
+  if (openDays.has(tradeDate)) {
+    return calendarPrev ?? recordedPrev;
+  }
+  if (recordedPrev && (!calendarPrev || recordedPrev > calendarPrev)) {
+    return recordedPrev;
+  }
+  return calendarPrev ?? recordedPrev;
 }
 
 /**
@@ -160,11 +170,7 @@ export function resolveReplayDates(
   }
 
   const openDays = new Set(database.getTradingDays(true).map((d) => d.date));
-  let prevTradeDate = getPrevTradingDate(tradeDate, openDays);
-  if (!prevTradeDate) {
-    // 若未缓存交易日历，则退回使用本地录制日期中严格早于 tradeDate 的最近一日
-    prevTradeDate = availableDates.find((d) => d < tradeDate) ?? null;
-  }
+  const prevTradeDate = resolvePrevReplayTradeDate(tradeDate, availableDates, openDays);
 
   return {
     tradeDate,
@@ -186,8 +192,8 @@ export class DayReplayEngine {
   private readonly stepIntervalMs: number;
   private readonly onStateUpdate?: (state: MarketDashboardState) => void;
   private readonly onReplayAlert?: (payload: AlertDispatchPayload) => void;
-  private readonly onStrategySignal?: (signal: EtfTSignal) => void;
 
+  private baselineMode: BaselineMode;
   private energyConfig: EnergyEngineConfig;
   private readonly alertEngine: AlertEngine;
   private enabledCoreIndices: CoreIndexSymbol[] = [...CORE_INDEX_SYMBOLS];
@@ -199,15 +205,26 @@ export class DayReplayEngine {
   private readonly todayAuctionBySymbol = new Map<string, { openPrice: number; auctionTurnover: number }>();
   private readonly prevAuctionBySymbol = new Map<string, { openPrice: number; auctionTurnover: number }>();
   private readonly predictionProfiles = new Map<string, IntradayPredictionProfile | null>();
+  private readonly multiDayBaselines = new Map<string, MultiDayBaselineResult | null>();
+  private readonly prevSeriesIncompleteBySymbol = new Map<string, boolean>();
 
   private currentStepIndex = -1;
   private timer: ReturnType<typeof setInterval> | null = null;
   private latestState: MarketDashboardState | null = null;
   private replayAlerts: AlertDispatchPayload[] = [];
   private nextReplayAlertId = -1;
-  private etfTSignals: EtfTSignal[] = [];
-  private etfTTrades: EtfTTrade[] = [];
-  private openEtfTrades = new Map<string, EtfTTrade>();
+  private suppressCallbacks = false;
+
+  private cachedPrevAggBars: ReturnType<typeof aggregateMarketTotalSeries>['bars'] = [];
+  private cachedPrevAggPoints: MarketTotalBarPoint[] = [];
+  private cachedPrevAggDegraded = false;
+  private cachedPrevAggHasGap = false;
+  private cachedPrevAggAuctionTurnover: number | null = null;
+  private cachedPrevFullDayTurnover: number | null = null;
+  private cachedTodayAggAuction: { auctionTurnover: number | null; degraded: boolean } = {
+    auctionTurnover: null,
+    degraded: true,
+  };
 
   constructor(options: DayReplayEngineOptions) {
     this.db = options.database;
@@ -220,8 +237,8 @@ export class DayReplayEngine {
         : DEFAULT_REPLAY_STEP_MS;
     this.onStateUpdate = options.onStateUpdate;
     this.onReplayAlert = options.onReplayAlert;
-    this.onStrategySignal = options.onStrategySignal;
 
+    this.baselineMode = options.baselineMode ?? DEFAULT_BASELINE_MODE;
     this.energyConfig = {
       ...DEFAULT_ENERGY_CONFIG,
       ...(options.energyConfig ?? {}),
@@ -254,9 +271,6 @@ export class DayReplayEngine {
     return this.latestState;
   }
 
-  getEtfTSignals(): EtfTSignal[] { return this.etfTSignals.map((s) => ({ ...s, reasons: [...s.reasons] })); }
-  getEtfTSummary() { return summarizeEtfTTrades(this.etfTTrades); }
-
   getReplayAlerts(): AlertEventRow[] {
     return this.replayAlerts.map((item) => ({ ...item }));
   }
@@ -283,6 +297,10 @@ export class DayReplayEngine {
       return item;
     });
     return count;
+  }
+
+  updateBaselineMode(mode: BaselineMode): void {
+    this.baselineMode = mode;
   }
 
   updateEnergyConfig(next: Partial<EnergyEngineConfig>): void {
@@ -339,6 +357,57 @@ export class DayReplayEngine {
       MARKET_TOTAL_SYMBOL,
       loadMarketTotalPredictionProfile(this.db, this.tradeDate)
     );
+    this.refreshPrecomputedMarketTotalBaselines();
+  }
+
+  private refreshPrecomputedMarketTotalBaselines(): void {
+    const [shSym, szSym] = MARKET_TOTAL_COMPONENTS;
+    const shPrevAll = this.prevBarsBySymbol.get(shSym) ?? [];
+    const szPrevAll = this.prevBarsBySymbol.get(szSym) ?? [];
+    const prevAggSeries = aggregateMarketTotalSeries(
+      toAggregatorBars(shPrevAll),
+      toAggregatorBars(szPrevAll)
+    );
+    this.cachedPrevAggBars = prevAggSeries.bars;
+    this.cachedPrevAggDegraded = prevAggSeries.degraded;
+    this.cachedPrevAggHasGap =
+      prevAggSeries.bars.length > 0 && hasSeriesGap(prevAggSeries.bars, TOTAL_MINUTE_BARS - 1);
+    this.cachedPrevAggPoints = prevAggSeries.bars.map((b) => ({
+      minuteIndex: b.minuteIndex,
+      cumTurnover: b.cumTurnover,
+      barTurnover: b.barTurnover,
+    }));
+    this.cachedPrevFullDayTurnover =
+      prevAggSeries.bars.length > 0
+        ? prevAggSeries.bars[prevAggSeries.bars.length - 1].cumTurnover
+        : null;
+
+    const shTodayAuc = this.todayAuctionBySymbol.get(shSym)?.auctionTurnover ?? null;
+    const szTodayAuc = this.todayAuctionBySymbol.get(szSym)?.auctionTurnover ?? null;
+    const todayAggAuc = aggregateMarketTotalAuction([
+      ...(shTodayAuc !== null
+        ? [{ symbol: shSym, tradeDate: this.tradeDate, auctionTurnover: shTodayAuc }]
+        : []),
+      ...(szTodayAuc !== null
+        ? [{ symbol: szSym, tradeDate: this.tradeDate, auctionTurnover: szTodayAuc }]
+        : []),
+    ]);
+    this.cachedTodayAggAuction = {
+      auctionTurnover: todayAggAuc.auctionTurnover,
+      degraded: todayAggAuc.degraded,
+    };
+
+    const shPrevAuc = this.prevAuctionBySymbol.get(shSym)?.auctionTurnover ?? null;
+    const szPrevAuc = this.prevAuctionBySymbol.get(szSym)?.auctionTurnover ?? null;
+    const prevAggAuc = aggregateMarketTotalAuction([
+      ...(shPrevAuc !== null && this.prevTradeDate
+        ? [{ symbol: shSym, tradeDate: this.prevTradeDate, auctionTurnover: shPrevAuc }]
+        : []),
+      ...(szPrevAuc !== null && this.prevTradeDate
+        ? [{ symbol: szSym, tradeDate: this.prevTradeDate, auctionTurnover: szPrevAuc }]
+        : []),
+    ]);
+    this.cachedPrevAggAuctionTurnover = prevAggAuc.auctionTurnover;
   }
 
   /** 启动加速定时回放（驱动渲染进程从 09:25 推进至 15:00） */
@@ -349,9 +418,6 @@ export class DayReplayEngine {
     this.replayAlerts = [];
     this.nextReplayAlertId = -1;
     this.alertEngine.resetCooldowns();
-    this.etfTSignals = [];
-    this.etfTTrades = [];
-    this.openEtfTrades.clear();
 
     // 立即推第一帧（09:25 集合竞价）
     this.stepNext();
@@ -395,6 +461,10 @@ export class DayReplayEngine {
     if (this.prevTradeDate) {
       const prevBars = this.db.getIntradayBars(sym, this.prevTradeDate);
       this.prevBarsBySymbol.set(sym, prevBars);
+      this.prevSeriesIncompleteBySymbol.set(
+        sym,
+        prevBars.length > 0 && hasSeriesGap(prevBars, TOTAL_MINUTE_BARS - 1)
+      );
 
       const prevAuc = this.db.getAuctionSnapshot(sym, this.prevTradeDate);
       if (prevAuc) {
@@ -405,6 +475,7 @@ export class DayReplayEngine {
       }
     } else {
       this.prevBarsBySymbol.set(sym, []);
+      this.prevSeriesIncompleteBySymbol.set(sym, false);
     }
 
     this.predictionProfiles.set(sym, loadSymbolPredictionProfile(this.db, sym, this.tradeDate));
@@ -445,18 +516,7 @@ export class DayReplayEngine {
           : 'AFTERNOON_SESSION';
 
     const triggeredThisStep: AlertDispatchPayload[] = [];
-    const emitReplayAlert = (ev: {
-      symbol: string;
-      name: string;
-      tradeDate: string;
-      minuteIndex: number;
-      direction: AlertDirection;
-      slope: number;
-      windowMultiple: number;
-      cumRatio: number;
-      message: string;
-      createdAt: number;
-    }) => {
+    const emitReplayAlert = (ev: AlertEventInput) => {
       const payload: AlertDispatchPayload = {
         ...ev,
         id: this.nextReplayAlertId--,
@@ -471,7 +531,9 @@ export class DayReplayEngine {
       };
       this.replayAlerts = [payload, ...this.replayAlerts].slice(0, 200);
       triggeredThisStep.push(payload);
-      this.onReplayAlert?.(payload);
+      if (!this.suppressCallbacks) {
+        this.onReplayAlert?.(payload);
+      }
     };
 
     const marketTotal = this.buildMarketTotalStep(minuteIndex, timestampMs, emitReplayAlert);
@@ -501,13 +563,14 @@ export class DayReplayEngine {
           isIndex: false,
           minuteIndex,
           timestampMs,
-          symbolOverride: parseWatchlistOverride(item),
+          symbolOverride: parseWatchlistAlertOverride(item),
           emitReplayAlert,
         })
       );
 
     const degradedReasons: string[] = [];
-    if (!this.prevTradeDate) {
+    const usingMultiDayMarketTotal = marketTotal.baselineMeta?.effectiveMode === 'avg_5d';
+    if (!this.prevTradeDate && !usingMultiDayMarketTotal) {
       degradedReasons.push('本地缺少上一交易日录制基线');
     }
     if (marketTotal.degraded && marketTotal.degradedReason) {
@@ -546,44 +609,19 @@ export class DayReplayEngine {
         stale: false,
         degraded: degradedReasons.length > 0,
         degradedReasons,
+        baselineMode: this.baselineMode,
         replay: replayInfo,
       },
       marketTotal,
       indices,
       watchlist,
-      recentAlerts: this.replayAlerts,
+      recentAlerts: [...this.replayAlerts],
     };
 
-    if (minuteIndex !== null) {
-      for (const item of this.watchlistItems) {
-        const bars = (this.todayBarsBySymbol.get(item.symbol) ?? []).filter((b) => b.minuteIndex <= minuteIndex);
-        const last = bars[bars.length - 1];
-        if (!last) continue;
-        const vwapDen = bars.reduce((s, b) => s + Math.max(0, b.barTurnover), 0);
-        const vwap = vwapDen > 0 ? bars.reduce((s, b) => s + b.price * Math.max(0, b.barTurnover), 0) / vwapDen : null;
-        const prior = bars.length > 5 ? bars[bars.length - 6].price : null;
-        const prevVolumes = bars.slice(-6, -1).map((b) => b.barTurnover).filter((v) => Number.isFinite(v) && v > 0);
-        const avgVolume = prevVolumes.length ? prevVolumes.reduce((a, b) => a + b, 0) / prevVolumes.length : null;
-        const ownVolumeMultiple = avgVolume && avgVolume > 0 ? last.barTurnover / avgVolume : null;
-        const signal = evaluateEtfTSignal({ symbol: item.symbol, minuteIndex, price: last.price, vwap, priceReturn5Pct: prior && prior > 0 ? ((last.price - prior) / prior) * 100 : null, ownVolumeMultiple, marketProjectedSlope5: marketTotal.metrics?.slope ?? null, marketRatioPct: marketTotal.metrics?.cumRatioPct ?? null, state: 'IDLE', availableShares: 1, isEtf: /^(15|16|51|56|58|159|588)\d{3}\.(SH|SZ)$/.test(item.symbol) });
-        this.etfTSignals.push(signal);
-        if (signal.direction) {
-          const open = this.openEtfTrades.get(signal.symbol);
-          if (open && open.direction !== signal.direction) {
-            const closed = { ...open, closeMinuteIndex: minuteIndex, closePrice: last.price, netReturn: calculateEtfTNetReturn(open.direction, open.openPrice, last.price), reason: '反向信号平仓' };
-            this.etfTTrades.push(closed);
-            this.openEtfTrades.delete(signal.symbol);
-          } else if (!open) {
-            this.openEtfTrades.set(signal.symbol, { direction: signal.direction, openMinuteIndex: minuteIndex, closeMinuteIndex: null, openPrice: last.price, closePrice: null, netReturn: null, reason: signal.reasons.join(' · ') });
-          }
-          this.onStrategySignal?.(signal);
-        }
-      }
-      if (this.etfTSignals.length > 1000) this.etfTSignals.splice(0, this.etfTSignals.length - 1000);
-    }
-
     this.latestState = state;
-    this.onStateUpdate?.(state);
+    if (!this.suppressCallbacks) {
+      this.onStateUpdate?.(state);
+    }
 
     return {
       stepIndex: nextStep,
@@ -592,6 +630,28 @@ export class DayReplayEngine {
       state,
       triggeredAlerts: triggeredThisStep,
     };
+  }
+
+  /** 同步静默计算 09:25 → 15:00 全天 241 帧快照（不触发外部回调，供独立控制台缓存与 Seek 使用） */
+  computeAllFrames(): ReplayStepResult[] {
+    this.stop();
+    this.reloadWatchlistAndPreload();
+    this.currentStepIndex = -1;
+    this.replayAlerts = [];
+    this.nextReplayAlertId = -1;
+    this.alertEngine.resetCooldowns();
+    this.suppressCallbacks = true;
+    try {
+      const frames: ReplayStepResult[] = [];
+      for (let s = 0; s < TOTAL_REPLAY_STEPS; s++) {
+        const res = this.stepNext();
+        if (!res) break;
+        frames.push(res);
+      }
+      return frames;
+    } finally {
+      this.suppressCallbacks = false;
+    }
   }
 
   /** 同步完整跑通 09:25 → 15:00 全天 241 帧并输出校验汇总 */
@@ -659,6 +719,24 @@ export class DayReplayEngine {
     };
   }
 
+  private getMultiDayBaseline(
+    symbol: string,
+    requiredCybScopeGroup?: CybScopeGroup | null
+  ): MultiDayBaselineResult | null {
+    const cacheKey = `${symbol}|${requiredCybScopeGroup ?? ''}`;
+    if (this.multiDayBaselines.has(cacheKey)) {
+      return this.multiDayBaselines.get(cacheKey) ?? null;
+    }
+    const baseline =
+      symbol === MARKET_TOTAL_SYMBOL
+        ? loadMarketTotalMultiDayBaseline(this.db, this.tradeDate)
+        : loadSymbolMultiDayBaseline(this.db, symbol, this.tradeDate, {
+            requiredCybScopeGroup,
+          });
+    this.multiDayBaselines.set(cacheKey, baseline);
+    return baseline;
+  }
+
   private findBarAt(
     symbol: string,
     store: Map<string, IntradayBarRow[]>,
@@ -672,24 +750,11 @@ export class DayReplayEngine {
   private buildMarketTotalStep(
     minuteIndex: number | null,
     timestampMs: number,
-    emitReplayAlert: (ev: {
-      symbol: string;
-      name: string;
-      tradeDate: string;
-      minuteIndex: number;
-      direction: AlertDirection;
-      slope: number;
-      windowMultiple: number;
-      cumRatio: number;
-      message: string;
-      createdAt: number;
-    }) => void
+    emitReplayAlert: (ev: AlertEventInput) => void
   ): MarketTotalState {
     const [shSym, szSym] = MARKET_TOTAL_COMPONENTS;
     const shTodayAll = this.todayBarsBySymbol.get(shSym) ?? [];
     const szTodayAll = this.todayBarsBySymbol.get(szSym) ?? [];
-    const shPrevAll = this.prevBarsBySymbol.get(shSym) ?? [];
-    const szPrevAll = this.prevBarsBySymbol.get(szSym) ?? [];
 
     const shTodayVisible =
       minuteIndex === null ? [] : shTodayAll.filter((b) => b.minuteIndex <= minuteIndex);
@@ -700,40 +765,48 @@ export class DayReplayEngine {
       toAggregatorBars(shTodayVisible),
       toAggregatorBars(szTodayVisible)
     );
-    const prevAggSeries = aggregateMarketTotalSeries(
-      toAggregatorBars(shPrevAll),
-      toAggregatorBars(szPrevAll)
-    );
 
     const shTodayAuc = this.todayAuctionBySymbol.get(shSym)?.auctionTurnover ?? null;
     const szTodayAuc = this.todayAuctionBySymbol.get(szSym)?.auctionTurnover ?? null;
-    const todayAggAuc = aggregateMarketTotalAuction([
-      ...(shTodayAuc !== null
-        ? [{ symbol: shSym, tradeDate: this.tradeDate, auctionTurnover: shTodayAuc }]
-        : []),
-      ...(szTodayAuc !== null
-        ? [{ symbol: szSym, tradeDate: this.tradeDate, auctionTurnover: szTodayAuc }]
-        : []),
-    ]);
-
-    const shPrevAuc = this.prevAuctionBySymbol.get(shSym)?.auctionTurnover ?? null;
-    const szPrevAuc = this.prevAuctionBySymbol.get(szSym)?.auctionTurnover ?? null;
-    const prevAggAuc = aggregateMarketTotalAuction([
-      ...(shPrevAuc !== null && this.prevTradeDate
-        ? [{ symbol: shSym, tradeDate: this.prevTradeDate, auctionTurnover: shPrevAuc }]
-        : []),
-      ...(szPrevAuc !== null && this.prevTradeDate
-        ? [{ symbol: szSym, tradeDate: this.prevTradeDate, auctionTurnover: szPrevAuc }]
-        : []),
-    ]);
-
-    const prevFullDayTurnover =
-      prevAggSeries.bars.length > 0
-        ? prevAggSeries.bars[prevAggSeries.bars.length - 1].cumTurnover
-        : null;
+    const todayAggAuc = this.cachedTodayAggAuction;
+    const prevAggBars = this.cachedPrevAggBars;
+    const prevAggAuctionTurnover = this.cachedPrevAggAuctionTurnover;
+    const prevFullDayTurnover = this.cachedPrevFullDayTurnover;
+    const multiDayBaseline =
+      this.baselineMode === 'avg_5d' ? this.getMultiDayBaseline(MARKET_TOTAL_SYMBOL) : null;
+    const baselineMeta = createBaselineMeta({
+      requestedMode: this.baselineMode,
+      multiDayBaseline,
+      prevTradeDate: this.prevTradeDate,
+      hasPrevDayData: prevAggBars.length > 0,
+    });
+    const usingMultiDay = baselineMeta.effectiveMode === 'avg_5d' && multiDayBaseline !== null;
+    const baselineSeriesPayload = usingMultiDay
+      ? multiDayBaseline.bars.map((b) => ({
+          minuteIndex: b.minuteIndex,
+          cumTurnover: b.cumTurnover,
+          barTurnover: b.barTurnover,
+        }))
+      : undefined;
+    const baselineAuctionPayload = usingMultiDay ? multiDayBaseline.auctionTurnover : undefined;
 
     if (minuteIndex === null) {
       // 09:25 集合竞价帧：展示竞价锚点，不进入连续竞价斜率与告警
+      let aucDegraded = todayAggAuc.degraded;
+      let aucDegradedReason: string | null = todayAggAuc.degraded
+        ? '09:25 集合竞价数据缺失（不补零）'
+        : null;
+      if (!aucDegraded && !usingMultiDay && prevAggBars.length === 0 && this.prevTradeDate) {
+        aucDegraded = true;
+        aucDegradedReason = 'MISSING_PREV_BASELINE';
+      } else if (
+        !aucDegraded &&
+        !usingMultiDay &&
+        (this.cachedPrevAggDegraded || this.cachedPrevAggHasGap)
+      ) {
+        aucDegraded = true;
+        aucDegradedReason = 'PREV_SERIES_INCOMPLETE';
+      }
       return {
         symbol: MARKET_TOTAL_SYMBOL,
         name: '沪深两市',
@@ -743,17 +816,16 @@ export class DayReplayEngine {
         shTurnover: shTodayAuc,
         szTurnover: szTodayAuc,
         auctionTurnover: todayAggAuc.auctionTurnover,
-        prevAuctionTurnover: prevAggAuc.auctionTurnover,
+        prevAuctionTurnover: prevAggAuctionTurnover,
         prevFullDayTurnover,
         metrics: null,
         todaySeries: [],
-        prevSeries: prevAggSeries.bars.map((b) => ({
-          minuteIndex: b.minuteIndex,
-          cumTurnover: b.cumTurnover,
-          barTurnover: b.barTurnover,
-        })),
-        degraded: todayAggAuc.degraded,
-        degradedReason: todayAggAuc.degraded ? '09:25 集合竞价数据缺失（不补零）' : null,
+        prevSeries: this.cachedPrevAggPoints,
+        baselineSeries: baselineSeriesPayload,
+        baselineAuctionTurnover: baselineAuctionPayload,
+        baselineMeta,
+        degraded: aucDegraded,
+        degradedReason: aucDegradedReason,
       };
     }
 
@@ -788,23 +860,36 @@ export class DayReplayEngine {
       { maxTimestampDriftMs: 60_000 }
     );
 
-    let degraded = snapAgg.degraded;
-    let degradedReason: string | null = snapAgg.reason;
-    if (prevAggSeries.bars.length === 0) {
+    const prevMissing = prevAggBars.length === 0;
+    const todayHasGap = todayAggSeries.degraded || hasSeriesGap(todayAggSeries.bars, minuteIndex);
+    const prevIncomplete =
+      !prevMissing && (this.cachedPrevAggDegraded || this.cachedPrevAggHasGap);
+
+    const alertDegraded = snapAgg.degraded || (!usingMultiDay && prevMissing);
+    let degraded = alertDegraded;
+    let degradedReason: string | null =
+      snapAgg.reason ?? (!usingMultiDay && prevMissing ? 'MISSING_PREV_BASELINE' : null);
+
+    if (!degraded && todayHasGap) {
       degraded = true;
-      degradedReason = degradedReason ?? 'MISSING_PREV_BASELINE';
+      degradedReason = todayAggSeries.degraded ? 'SERIES_INCOMPLETE' : 'SERIES_GAP';
+    } else if (!degraded && !usingMultiDay && prevIncomplete) {
+      degraded = true;
+      degradedReason = 'PREV_SERIES_INCOMPLETE';
     }
 
     const alertCfg = resolveAlertConfig(this.alertEngine.getGlobalConfig());
     const metrics = !snapAgg.degraded
       ? evaluateEnergy({
           todaySeries: todayAggSeries.bars,
-          prevSeries: prevAggSeries.bars,
+          prevSeries: prevAggBars,
+          baselineSeries: usingMultiDay ? multiDayBaseline.bars : undefined,
+          baselineAuctionTurnover: baselineAuctionPayload,
           minuteIndex,
           currentTodayCumTurnover: snapAgg.cumTurnover,
           elapsedSeconds: 60,
           prevFullDayTurnover,
-          prevAuctionTurnover: prevAggAuc.auctionTurnover,
+          prevAuctionTurnover: prevAggAuctionTurnover,
           predictionProfile: this.predictionProfiles.get(MARKET_TOTAL_SYMBOL) ?? null,
           config: {
             ...this.energyConfig,
@@ -820,7 +905,8 @@ export class DayReplayEngine {
         tradeDate: this.tradeDate,
         timestampMs,
         metrics,
-        degraded,
+        degraded: alertDegraded,
+        baselineLabel: formatBaselineCopy(baselineMeta).alertTag,
       });
       if (evalRes.triggered && evalRes.event) {
         emitReplayAlert(evalRes.event);
@@ -836,7 +922,7 @@ export class DayReplayEngine {
       shTurnover: snapAgg.shTurnover,
       szTurnover: snapAgg.szTurnover,
       auctionTurnover: todayAggAuc.auctionTurnover,
-      prevAuctionTurnover: prevAggAuc.auctionTurnover,
+      prevAuctionTurnover: prevAggAuctionTurnover,
       prevFullDayTurnover,
       metrics,
       todaySeries: todayAggSeries.bars.map((b) => ({
@@ -844,20 +930,14 @@ export class DayReplayEngine {
         cumTurnover: b.cumTurnover,
         barTurnover: b.barTurnover,
       })),
-      prevSeries: prevAggSeries.bars.map((b) => ({
-        minuteIndex: b.minuteIndex,
-        cumTurnover: b.cumTurnover,
-        barTurnover: b.barTurnover,
-      })),
+      prevSeries: this.cachedPrevAggPoints,
+      baselineSeries: baselineSeriesPayload,
+      baselineAuctionTurnover: baselineAuctionPayload,
+      baselineMeta,
       shReference: {
         todaySeries: [...shTodayVisible],
         minuteIndex,
         livePrice: shTodayVisible.length > 0 ? shTodayVisible[shTodayVisible.length - 1].price : null,
-        // 回放模式下没有实时快照，昨收取昨日分时的最后一根价格；缺失为 null，不补零
-        prevClose:
-          shPrevAll.length > 0 && Number.isFinite(shPrevAll[shPrevAll.length - 1].price)
-            ? shPrevAll[shPrevAll.length - 1].price
-            : null,
       },
       degraded,
       degradedReason,
@@ -873,18 +953,7 @@ export class DayReplayEngine {
     minuteIndex: number | null;
     timestampMs: number;
     symbolOverride?: SymbolAlertOverride;
-    emitReplayAlert: (ev: {
-      symbol: string;
-      name: string;
-      tradeDate: string;
-      minuteIndex: number;
-      direction: AlertDirection;
-      slope: number;
-      windowMultiple: number;
-      cumRatio: number;
-      message: string;
-      createdAt: number;
-    }) => void;
+    emitReplayAlert: (ev: AlertEventInput) => void;
   }): SymbolEnergySnapshot {
     const { symbol, name, minuteIndex, timestampMs } = params;
     const todayAll = this.todayBarsBySymbol.get(symbol) ?? [];
@@ -896,9 +965,43 @@ export class DayReplayEngine {
     const prevAuc = this.prevAuctionBySymbol.get(symbol)?.auctionTurnover ?? null;
     const prevFullDayTurnover =
       prevAll.length > 0 ? prevAll[prevAll.length - 1].cumTurnover : null;
-    const prevClose = prevAll.length > 0 ? prevAll[prevAll.length - 1].price : 0;
+    const prevClose = resolvePrevClose({ prevSeries: prevAll }) ?? 0;
+
+    const activeCybScope = resolveActiveCybScopeGroup({
+      symbol,
+      todayBars: todayVisible.length > 0 ? todayVisible : todayAll,
+      liveSnap: null,
+    });
+    const multiDayBaseline =
+      this.baselineMode === 'avg_5d' && !activeCybScope.conflict
+        ? this.getMultiDayBaseline(symbol, activeCybScope.group)
+        : null;
+    const baselineMeta = createBaselineMeta({
+      requestedMode: this.baselineMode,
+      multiDayBaseline,
+      prevTradeDate: this.prevTradeDate,
+      hasPrevDayData: prevAll.length > 0,
+    });
+    const usingMultiDay = baselineMeta.effectiveMode === 'avg_5d' && multiDayBaseline !== null;
+    const baselineSeriesPayload = usingMultiDay
+      ? multiDayBaseline.bars.map((b) => ({
+          minuteIndex: b.minuteIndex,
+          cumTurnover: b.cumTurnover,
+          barTurnover: b.barTurnover,
+        }))
+      : undefined;
+    const baselineAuctionPayload = usingMultiDay ? multiDayBaseline.auctionTurnover : undefined;
 
     if (minuteIndex === null) {
+      let aucDegraded = todayAuc === null;
+      let aucDegradedReason: string | null = todayAuc === null ? 'NO_AUCTION_SNAPSHOT' : null;
+      if (!aucDegraded && !usingMultiDay && prevAll.length === 0) {
+        aucDegraded = true;
+        aucDegradedReason = 'MISSING_PREV_BASELINE';
+      } else if (!aucDegraded && !usingMultiDay && this.prevSeriesIncompleteBySymbol.get(symbol)) {
+        aucDegraded = true;
+        aucDegradedReason = 'PREV_SERIES_INCOMPLETE';
+      }
       return {
         symbol,
         name: MONITORED_INDEX_NAMES[symbol] ?? name,
@@ -912,31 +1015,46 @@ export class DayReplayEngine {
         prevFullDayTurnover,
         todaySeries: [],
         prevSeries: prevAll,
-        degraded: todayAuc === null,
-        degradedReason: todayAuc === null ? 'NO_AUCTION_SNAPSHOT' : null,
+        baselineSeries: baselineSeriesPayload,
+        baselineAuctionTurnover: baselineAuctionPayload,
+        baselineMeta,
+        degraded: aucDegraded,
+        degradedReason: aucDegradedReason,
       };
     }
 
     const curBar = todayVisible.find((b) => b.minuteIndex === minuteIndex) ?? null;
-    const crossSourceMismatch = hasCybCrossSourceMismatch({
-      symbol,
-      todayBars: todayVisible,
-      prevBars: prevAll,
-      liveSnap: null,
-    });
+    const crossSourceMismatch = usingMultiDay
+      ? activeCybScope.conflict
+      : hasCybCrossSourceMismatch({
+          symbol,
+          todayBars: todayVisible,
+          prevBars: prevAll,
+          liveSnap: null,
+        });
 
     let degraded = false;
     let degradedReason: string | null = null;
+    let alertDegraded = false;
     if (!curBar) {
       degraded = true;
       degradedReason = 'MISSING_MINUTE_BAR';
+      alertDegraded = true;
     } else if (crossSourceMismatch) {
       degraded = true;
       degradedReason = 'CROSS_SOURCE_SCOPE_MISMATCH';
+      alertDegraded = true;
     }
-    if (prevAll.length === 0) {
+    if (!usingMultiDay && prevAll.length === 0) {
       degraded = true;
       degradedReason = degradedReason ?? 'MISSING_PREV_BASELINE';
+      alertDegraded = true;
+    } else if (hasSeriesGap(todayVisible, minuteIndex)) {
+      degraded = true;
+      degradedReason = degradedReason ?? 'SERIES_GAP';
+    } else if (!usingMultiDay && this.prevSeriesIncompleteBySymbol.get(symbol)) {
+      degraded = true;
+      degradedReason = degradedReason ?? 'PREV_SERIES_INCOMPLETE';
     }
 
     const quote: QuoteSnapshot | null = curBar
@@ -964,6 +1082,8 @@ export class DayReplayEngine {
         ? evaluateEnergy({
             todaySeries: todayVisible,
             prevSeries: prevAll,
+            baselineSeries: usingMultiDay ? multiDayBaseline.bars : undefined,
+            baselineAuctionTurnover: baselineAuctionPayload,
             minuteIndex,
             currentTodayCumTurnover: curBar.cumTurnover,
             elapsedSeconds: 60,
@@ -984,8 +1104,9 @@ export class DayReplayEngine {
         tradeDate: this.tradeDate,
         timestampMs,
         metrics,
-        degraded,
+        degraded: alertDegraded,
         symbolOverride: params.symbolOverride,
+        baselineLabel: formatBaselineCopy(baselineMeta).alertTag,
       });
       if (evalRes.triggered && evalRes.event) {
         params.emitReplayAlert(evalRes.event);
@@ -1005,6 +1126,9 @@ export class DayReplayEngine {
       prevFullDayTurnover,
       todaySeries: todayVisible,
       prevSeries: prevAll,
+      baselineSeries: baselineSeriesPayload,
+      baselineAuctionTurnover: baselineAuctionPayload,
+      baselineMeta,
       degraded,
       degradedReason,
     };

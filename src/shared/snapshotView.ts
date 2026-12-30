@@ -1,3 +1,4 @@
+import { computeChangePct, resolvePrevClose } from '../core/volumePriceQuadrant';
 import type { SymbolEnergySnapshot } from './types';
 
 /**
@@ -25,28 +26,39 @@ export function resolveSymbolTurnover(item: SymbolEnergySnapshot | null | undefi
 }
 
 /**
+ * 解析单标的昨收（prevClose）：
+ * 实盘优先采用 quote.prevClose（有限且 > 0）；无实时快照时仅当 prevSeries 含收盘分钟
+ * （minuteIndex === 239）时回退该收盘价，绝不拿盘中残缺末点冒充昨收。
+ */
+export function resolveSymbolPrevClose(
+  item: SymbolEnergySnapshot | null | undefined
+): number | null {
+  if (!item) return null;
+  return resolvePrevClose({
+    quotePrevClose: item.quote?.prevClose,
+    prevSeries: item.prevSeries,
+  });
+}
+
+/**
  * 读取单标的涨跌幅百分比：
- * 优先实时快照；复盘模式无快照时基于今昨分时末点收盘价推算；缺失返回 null。
+ * 优先采用现价与昨收均有效的实时快照 quote.changePct；无有效快照时基于现价与严格昨收推算；缺失返回 null。
  */
 export function resolveSymbolChangePct(item: SymbolEnergySnapshot | null | undefined): number | null {
   if (!item) return null;
-  if (item.quote && Number.isFinite(item.quote.changePct)) {
+  if (
+    item.quote &&
+    Number.isFinite(item.quote.price) &&
+    item.quote.price > 0 &&
+    Number.isFinite(item.quote.prevClose) &&
+    item.quote.prevClose > 0 &&
+    Number.isFinite(item.quote.changePct)
+  ) {
     return item.quote.changePct;
   }
-  const lastToday =
-    item.todaySeries.length > 0 ? item.todaySeries[item.todaySeries.length - 1] : null;
-  const lastPrev =
-    item.prevSeries.length > 0 ? item.prevSeries[item.prevSeries.length - 1] : null;
-  if (
-    lastToday &&
-    lastPrev &&
-    Number.isFinite(lastToday.price) &&
-    Number.isFinite(lastPrev.price) &&
-    lastPrev.price > 0
-  ) {
-    return ((lastToday.price - lastPrev.price) / lastPrev.price) * 100;
-  }
-  return null;
+  const price = resolveSymbolPrice(item);
+  const prevClose = resolveSymbolPrevClose(item);
+  return computeChangePct(price, prevClose);
 }
 
 /**

@@ -63,8 +63,12 @@ export const DEFAULT_ENERGY_CONFIG: EnergyEngineConfig = {
 export interface EnergyEvaluationInput {
   /** 今日连续交易分钟序列（仅含 minuteIndex 0..239，不含 09:25 竞价锚点） */
   readonly todaySeries: readonly MinuteTurnoverPoint[];
-  /** 上一交易日连续交易分钟序列（0..239） */
+  /** 上一交易日连续交易分钟序列（0..239，用于默认昨日对比与全天预测单日回退） */
   readonly prevSeries: readonly MinuteTurnoverPoint[];
+  /** 可选：独立对比基线序列（如近 5 日同期均值）；省略时沿用 prevSeries，且绝不影响全天预测公式 */
+  readonly baselineSeries?: readonly MinuteTurnoverPoint[] | null;
+  /** 可选：独立对比基线的 09:25 竞价锚点（仅在传入 baselineSeries 时生效，缺失时不回退 prevAuctionTurnover） */
+  readonly baselineAuctionTurnover?: number | null;
   /** 当前评估的连续交易分钟索引 t ∈ [0, 239] */
   readonly minuteIndex: number;
   /** 盘中未闭合分钟的实时累计成交额（元）；省略时从 todaySeries[minuteIndex] 读取 */
@@ -409,6 +413,11 @@ export function evaluateEnergy(input: EnergyEvaluationInput): EnergyMetrics {
   const elapsedSeconds = hasValidElapsed ? Math.max(0, Math.min(60, rawElapsed)) : 0;
   const todayMap = toTurnoverMap(input.todaySeries);
   const prevMap = toTurnoverMap(input.prevSeries);
+  const hasCustomBaseline = Boolean(input.baselineSeries && input.baselineSeries.length > 0);
+  const comparisonMap = hasCustomBaseline ? toTurnoverMap(input.baselineSeries!) : prevMap;
+  const comparisonAuction = hasCustomBaseline
+    ? (input.baselineAuctionTurnover ?? null)
+    : input.prevAuctionTurnover;
 
   const todayAtT =
     input.currentTodayCumTurnover !== undefined
@@ -418,8 +427,13 @@ export function evaluateEnergy(input: EnergyEvaluationInput): EnergyMetrics {
       : todayMap.get(t) ?? null;
 
   const prevAlignedAtT = hasValidElapsed
-    ? alignPrevCumTurnover(prevMap, t, elapsedSeconds, input.prevAuctionTurnover)
+    ? alignPrevCumTurnover(comparisonMap, t, elapsedSeconds, comparisonAuction)
     : null;
+  const prevDayAlignedAtT = hasCustomBaseline
+    ? hasValidElapsed
+      ? alignPrevCumTurnover(prevMap, t, elapsedSeconds, input.prevAuctionTurnover)
+      : null
+    : prevAlignedAtT;
 
   let cumDiff: number | null = null;
   let cumRatio: number | null = null;
@@ -441,7 +455,7 @@ export function evaluateEnergy(input: EnergyEvaluationInput): EnergyMetrics {
     }
   }
 
-  // 全天预测成交额：优先采用多日分时占比模板 + 剩余时段贝叶斯收缩；模板无法对齐当前分钟/秒数时无缝回退至昨日单日占比 + 贝叶斯收缩
+  // 全天预测成交额：优先采用多日分时占比模板 + 剩余时段贝叶斯收缩；模板无法对齐时回退至昨日单日占比（不受对比基线切换影响）
   if (todayAtT !== null && hasValidElapsed) {
     if (input.predictionProfile && input.predictionProfile.sampleDays > 0) {
       const profileShare = alignProfileShare(input.predictionProfile, t, elapsedSeconds);
@@ -456,12 +470,12 @@ export function evaluateEnergy(input: EnergyEvaluationInput): EnergyMetrics {
     }
     if (
       predictedFullDayTurnover === null &&
-      prevAlignedAtT !== null &&
-      prevAlignedAtT > 0 &&
+      prevDayAlignedAtT !== null &&
+      prevDayAlignedAtT > 0 &&
       isValidNumber(input.prevFullDayTurnover) &&
       input.prevFullDayTurnover > 0
     ) {
-      const singleDayShare = Math.min(1, prevAlignedAtT / input.prevFullDayTurnover);
+      const singleDayShare = Math.min(1, prevDayAlignedAtT / input.prevFullDayTurnover);
       predictedFullDayTurnover = computeBayesianFullDayPrediction({
         todayCumTurnover: todayAtT,
         baselineFullDayTurnover: input.prevFullDayTurnover,
@@ -478,7 +492,7 @@ export function evaluateEnergy(input: EnergyEvaluationInput): EnergyMetrics {
   if (Number.isInteger(W) && W >= 1 && t >= W) {
     windowMultiple = computeWindowMultipleAt({
       todayMap,
-      prevMap,
+      prevMap: comparisonMap,
       k: t,
       window: W,
       todayOverride: todayAtT,
@@ -493,7 +507,7 @@ export function evaluateEnergy(input: EnergyEvaluationInput): EnergyMetrics {
   } else if (Number.isInteger(W) && W >= 1 && t >= 1 && t < W) {
     const prefixMult = computeWindowMultipleAt({
       todayMap,
-      prevMap,
+      prevMap: comparisonMap,
       k: t,
       window: W,
       todayOverride: todayAtT,
@@ -515,7 +529,7 @@ export function evaluateEnergy(input: EnergyEvaluationInput): EnergyMetrics {
           ? windowMultiple
           : computeWindowMultipleAt({
               todayMap,
-              prevMap,
+              prevMap: comparisonMap,
               k,
               window: W,
             });
@@ -553,6 +567,8 @@ export function evaluateEnergy(input: EnergyEvaluationInput): EnergyMetrics {
 export function evaluateEnergySeries(params: {
   readonly todaySeries: readonly MinuteTurnoverPoint[];
   readonly prevSeries: readonly MinuteTurnoverPoint[];
+  readonly baselineSeries?: readonly MinuteTurnoverPoint[] | null;
+  readonly baselineAuctionTurnover?: number | null;
   readonly prevFullDayTurnover?: number | null;
   readonly prevAuctionTurnover?: number | null;
   readonly predictionProfile?: IntradayPredictionProfile | null;
@@ -566,6 +582,8 @@ export function evaluateEnergySeries(params: {
     evaluateEnergy({
       todaySeries: params.todaySeries,
       prevSeries: params.prevSeries,
+      baselineSeries: params.baselineSeries,
+      baselineAuctionTurnover: params.baselineAuctionTurnover,
       minuteIndex,
       elapsedSeconds: 60,
       prevFullDayTurnover: params.prevFullDayTurnover,

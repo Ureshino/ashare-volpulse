@@ -1,3 +1,4 @@
+import { tencentVolumeShares } from '../../../shared/tencentVolume';
 import { minuteIndexToLabel, TOTAL_TRADING_MINUTES } from '../../../core/tradingClock';
 import { MARKET_TOTAL_SYMBOL } from '../../../shared/constants';
 import type { KlineMaSeries } from '../../../shared/kline';
@@ -102,7 +103,10 @@ export function buildIntradayAverageSeries(
   for (const bar of snapshot.todaySeries) {
     if (bar.minuteIndex < 0 || bar.minuteIndex >= TOTAL_TRADING_MINUTES) continue;
     const turnover = bar.cumTurnover;
-    const volume = bar.cumVolume;
+    // 旧腾讯缓存统一乘过 100，先还原原始单位再判定，兼容新旧记录混排。
+    const volume = bar.source === 'tencent' && /^68[89]/.test(snapshot.symbol)
+      ? tencentVolumeShares(snapshot.symbol, bar.cumVolume / 100, turnover, bar.price)
+      : bar.cumVolume;
     if (!Number.isFinite(turnover) || turnover <= 0) continue;
     if (!Number.isFinite(volume) || volume <= 0) continue;
     const average = turnover / volume;
@@ -110,6 +114,16 @@ export function buildIntradayAverageSeries(
     slots[bar.minuteIndex + 1] = average;
   }
 
+  // 部分科创板实时源只返回价格和累计成交额，缺少分时累计量时，
+  // 用快照累计成交额/成交量补齐当前最后一个槽，确保均价和乖离线仍可显示。
+  if (!slots.some((v) => v !== null)) {
+    const quote = snapshot.quote;
+    if (quote && Number.isFinite(quote.turnover) && quote.turnover > 0 && Number.isFinite(quote.volumeShares) && quote.volumeShares > 0) {
+      const average = quote.turnover / quote.volumeShares;
+      const last = snapshot.todaySeries.at(-1)?.minuteIndex;
+      if (Number.isFinite(average) && average > 0 && last !== undefined) slots[last + 1] = average;
+    }
+  }
   return slots;
 }
 
@@ -139,14 +153,15 @@ export function resolveIntradayAxisBounds(params: {
   priceSeries: ReadonlyArray<number | null>;
   averageSeries?: ReadonlyArray<number | null>;
 }): IntradayAxisBounds | null {
-  const { preClose, priceLimitPct, priceSeries, averageSeries } = params;
+  const { preClose, priceLimitPct, priceSeries } = params;
   if (!isValidPositive(preClose)) return null;
   if (priceLimitPct === null || !Number.isFinite(priceLimitPct) || priceLimitPct <= 0) {
     return null;
   }
 
   let maxAbsPct = 0;
-  for (const series of [priceSeries, averageSeries ?? []]) {
+  // 展示区间只依据真实价格波动，均价/乖离线不参与分档，避免行情源单位异常把科创板撑到 ±20%。
+  for (const series of [priceSeries]) {
     for (const value of series) {
       if (!isValidPositive(value)) continue;
       const deviationPct = Math.abs((value - preClose) / preClose) * 100;

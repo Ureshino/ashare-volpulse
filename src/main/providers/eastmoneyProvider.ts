@@ -3,6 +3,7 @@ import {
   minuteIndexToLabel,
   upstreamMinuteLabelToIndex,
 } from '../../core/tradingClock';
+import { classifySupportedSymbol } from '../../shared/constants';
 import type {
   IntradayBarRow,
   IntradayDayData,
@@ -76,9 +77,13 @@ export function parseEastmoneyIntradayResponse(
     const tradeDate = sortedDates[dateIdx];
     const rows = byDate.get(tradeDate) ?? [];
     let auction: { openPrice: number; auctionTurnover: number } | null = null;
-    let runningCumVolume = 0;
-    let runningCumTurnover = 0;
-    const bars: IntradayBarRow[] = [];
+    let auctionVolShares = 0;
+    const rawEntries: Array<{
+      minuteIndex: number;
+      price: number;
+      barVolShares: number;
+      barTurnover: number;
+    }> = [];
     const seenIndices = new Set<number>();
 
     for (const row of rows) {
@@ -104,8 +109,7 @@ export function parseEastmoneyIntradayResponse(
 
       if (timeStr === '09:30') {
         auction = { openPrice: price, auctionTurnover: barTurnover };
-        runningCumVolume += barVolShares;
-        runningCumTurnover += barTurnover;
+        auctionVolShares = barVolShares;
         continue;
       }
 
@@ -114,24 +118,31 @@ export function parseEastmoneyIntradayResponse(
         continue;
       }
       seenIndices.add(minuteIndex);
+      rawEntries.push({ minuteIndex, price, barVolShares, barTurnover });
+    }
 
-      runningCumVolume += barVolShares;
-      runningCumTurnover += barTurnover;
+    // 先按 minuteIndex 升序排列后再累加当日累计成交量与累计成交额，防止上游乱序导致累计前缀偏移
+    rawEntries.sort((a, b) => a.minuteIndex - b.minuteIndex);
+
+    let runningCumVolume = auctionVolShares;
+    let runningCumTurnover = auction ? auction.auctionTurnover : 0;
+    const bars: IntradayBarRow[] = [];
+    for (const entry of rawEntries) {
+      runningCumVolume += entry.barVolShares;
+      runningCumTurnover += entry.barTurnover;
 
       bars.push({
         symbol: upperSymbol,
         tradeDate,
-        minuteIndex,
-        minuteStr: minuteIndexToLabel(minuteIndex),
-        price,
+        minuteIndex: entry.minuteIndex,
+        minuteStr: minuteIndexToLabel(entry.minuteIndex),
+        price: entry.price,
         cumVolume: runningCumVolume,
         cumTurnover: runningCumTurnover,
-        barTurnover,
+        barTurnover: entry.barTurnover,
         source: 'eastmoney',
       });
     }
-
-    bars.sort((a, b) => a.minuteIndex - b.minuteIndex);
     // 东财 trends2 顶层 data.preClose 仅代表最新交易日的昨收，不可广播赋给更早的历史日期
     const prevClose = dateIdx === sortedDates.length - 1 ? latestDayPrevClose : null;
     result.push({
@@ -256,6 +267,19 @@ export function parseEastmoneySearchResponse(payload: unknown, limit = 10): Tick
     const typeName = String(row.SecurityTypeName ?? '');
     const upperTypeName = typeName.toUpperCase();
     const classify = String(row.Classify ?? '');
+    if (
+      classify === 'BStock' ||
+      classify === 'Bond' ||
+      classify === 'OTCFUND' ||
+      upperTypeName.includes('B股') ||
+      upperTypeName.includes('沪B') ||
+      upperTypeName.includes('深B') ||
+      typeName.includes('债') ||
+      typeName.includes('回购')
+    ) {
+      continue;
+    }
+
     const isIndex = classify === 'Index' || typeName.includes('指数');
     const isFund =
       classify === 'Fund' ||
@@ -266,13 +290,16 @@ export function parseEastmoneySearchResponse(payload: unknown, limit = 10): Tick
       !isFund && (classify === 'AStock' || typeName.includes('A') || typeName.includes('股'));
     if (!isIndex && !isStock && !isFund) continue;
 
+    const classified = classifySupportedSymbol(symbol);
+    if (!classified) continue;
+
     seen.add(symbol);
     results.push({
       symbol,
       ticker,
       name: String(row.Name ?? '').trim() || symbol,
       exchange,
-      assetType: isIndex ? 'INDEX' : isFund ? 'FUND' : 'STOCK',
+      assetType: classified,
       source: 'eastmoney',
     });
     if (results.length >= limit) break;

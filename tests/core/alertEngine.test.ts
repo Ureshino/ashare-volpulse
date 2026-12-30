@@ -271,4 +271,50 @@ describe('AlertEngine', () => {
     expect(windowMatched.triggered).toBe(true);
     expect(windowMatched.direction).toBe('SURGE');
   });
+
+  it('enforces global enabled as master gate even when symbolOverride sets enabled=true', () => {
+    // 全局关闭时，单股覆写 enabled: true 绝不能反向绕过总闸门
+    expect(resolveAlertConfig({ enabled: false }, { enabled: true }).enabled).toBe(false);
+    expect(resolveAlertConfig({ enabled: true }, { enabled: false }).enabled).toBe(false);
+    expect(resolveAlertConfig({ enabled: true }, { enabled: true }).enabled).toBe(true);
+
+    const engine = new AlertEngine({ enabled: false });
+    const d = '2026-11-24';
+    const ts = shanghaiToTimestampMs(d, 10, 30, 0);
+
+    const blockedWatchlist = engine.evaluate({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: d,
+      timestampMs: ts,
+      metrics: makeMetrics({ minuteIndex: 60, slope: 6.0, windowMultiple: 2.5 }),
+      symbolOverride: { enabled: true },
+    });
+    expect(blockedWatchlist.triggered).toBe(false);
+    expect(blockedWatchlist.skipReason).toBe('DISABLED');
+
+    // 重新开启全局后：单股关闭仍仅抑制该股，单股开启正常触发
+    engine.updateGlobalConfig({ enabled: true });
+    const singleDisabled = engine.evaluate({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: d,
+      timestampMs: ts,
+      metrics: makeMetrics({ minuteIndex: 60, slope: 6.0, windowMultiple: 2.5 }),
+      symbolOverride: { enabled: false },
+    });
+    expect(singleDisabled.triggered).toBe(false);
+    expect(singleDisabled.skipReason).toBe('DISABLED');
+
+    const singleEnabled = engine.evaluate({
+      symbol: '300750.SZ',
+      name: '宁德时代',
+      tradeDate: d,
+      timestampMs: ts,
+      metrics: makeMetrics({ minuteIndex: 60, slope: 6.0, windowMultiple: 2.5 }),
+      symbolOverride: { enabled: true },
+    });
+    expect(singleEnabled.triggered).toBe(true);
+    expect(singleEnabled.direction).toBe('SURGE');
+  });
 });

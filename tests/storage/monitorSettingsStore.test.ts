@@ -48,6 +48,7 @@ describe('MonitorSettingsStore', () => {
 
     expect(updated).toEqual({
       pollingIntervalSec: 15,
+      baselineMode: 'prev_day',
       expandThresholdPct: 8.5,
       shrinkThresholdPct: -7.5,
       slopeWindow: 10,
@@ -60,7 +61,12 @@ describe('MonitorSettingsStore', () => {
       cooldownMinutes: 8,
       enabledCoreIndices: ['000001.SH', '399001.SZ', '399006.SZ', '000680.SH'],
       enabledOptionalIndices: [],
-      fusionStrategy: expect.any(Object),
+      marketThresholds: {
+        turnoverMilestonesYi: [],
+        predictedAboveYi: null,
+        predictedBelowYi: null,
+      },
+      indexThresholds: {},
     });
 
     // 模拟重启重新加载
@@ -106,6 +112,32 @@ describe('MonitorSettingsStore', () => {
     expect(new MonitorSettingsStore(db).load().enabledOptionalIndices).toEqual([]);
   });
 
+  it('defaults baselineMode to prev_day for legacy configs, persists avg_5d across reloads, and rejects invalid values', () => {
+    const db = createMemoryDb();
+    db.setSetting('monitor.config', {
+      pollingIntervalSec: 5,
+      expandThresholdPct: 6,
+    });
+
+    const store = new MonitorSettingsStore(db);
+    expect(store.load().baselineMode).toBe('prev_day');
+
+    const switched = store.update({ baselineMode: 'avg_5d' });
+    expect(switched.baselineMode).toBe('avg_5d');
+    expect(new MonitorSettingsStore(db).load().baselineMode).toBe('avg_5d');
+
+    // 修改其他字段时保留 baselineMode
+    const patched = store.update({ pollingIntervalSec: 4 });
+    expect(patched.baselineMode).toBe('avg_5d');
+
+    // 非法基线模式值安全回退到已有合法值
+    const sanitized = sanitizeMonitorConfig(
+      { baselineMode: 'avg_10d' as unknown as MonitorConfig['baselineMode'] },
+      patched
+    );
+    expect(sanitized.baselineMode).toBe('avg_5d');
+  });
+
   it('allows disabling individual or all core indices and preserves legacy configs without enabledCoreIndices', () => {
     const db = createMemoryDb();
     // 模拟旧版数据库里不含 enabledCoreIndices 字段的 monitor.config
@@ -142,5 +174,69 @@ describe('MonitorSettingsStore', () => {
     const allHidden = store.update({ enabledCoreIndices: [] });
     expect(allHidden.enabledCoreIndices).toEqual([]);
     expect(new MonitorSettingsStore(db).load().enabledCoreIndices).toEqual([]);
+  });
+
+  it('defaults threshold rules to empty for legacy configs and persists sanitized market/index threshold rules', () => {
+    const db = createMemoryDb();
+    db.setSetting('monitor.config', {
+      pollingIntervalSec: 3,
+      baselineMode: 'prev_day',
+    });
+
+    const store = new MonitorSettingsStore(db);
+    const legacy = store.load();
+    expect(legacy.marketThresholds).toEqual({
+      turnoverMilestonesYi: [],
+      predictedAboveYi: null,
+      predictedBelowYi: null,
+    });
+    expect(legacy.indexThresholds).toEqual({});
+
+    const updated = store.update({
+      marketThresholds: {
+        turnoverMilestonesYi: [15000, 10000, 10000, -500, 0, 1_500_000],
+        predictedAboveYi: 18000,
+        predictedBelowYi: -100,
+      },
+      indexThresholds: {
+        '000001.SH': {
+          enabled: true,
+          priceAbove: 3400.1234,
+          priceBelow: 0,
+          changePctAbove: 2.5,
+          changePctBelow: -1.8,
+        },
+        '000300.SH': {
+          enabled: false,
+          priceAbove: 4100,
+        },
+      },
+    });
+
+    expect(updated.marketThresholds).toEqual({
+      turnoverMilestonesYi: [10000, 15000],
+      predictedAboveYi: 18000,
+      predictedBelowYi: null,
+    });
+    expect(updated.indexThresholds).toEqual({
+      '000001.SH': {
+        enabled: true,
+        priceAbove: 3400.1234,
+        changePctAbove: 2.5,
+        changePctBelow: -1.8,
+      },
+      '000300.SH': {
+        enabled: false,
+        priceAbove: 4100,
+      },
+    });
+
+    // 重启重载及修改其他字段不丢失阈值规则
+    const reloaded = new MonitorSettingsStore(db).load();
+    expect(reloaded.marketThresholds).toEqual(updated.marketThresholds);
+    expect(reloaded.indexThresholds).toEqual(updated.indexThresholds);
+    const afterOtherPatch = store.update({ pollingIntervalSec: 6 });
+    expect(afterOtherPatch.marketThresholds).toEqual(updated.marketThresholds);
+    expect(afterOtherPatch.indexThresholds).toEqual(updated.indexThresholds);
   });
 });

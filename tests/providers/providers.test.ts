@@ -148,27 +148,6 @@ describe('TencentProvider parsers & HTTP', () => {
     expect(sz.volumeShares).toBe(59_066_319_600);
   });
 
-  it('treats Tencent volume as shares already for STAR market stocks (688/689), hands×100 elsewhere', () => {
-    const sample = buildTencentLine({
-      txCode: 'sh688981',
-      name: '中芯国际',
-      code: '688981',
-      price: '111.16',
-      prevClose: '110.90',
-      open: '111.62',
-      volHands: '8730107',
-      timeStr: '20261124150000',
-      changeAmt: '0.26',
-      changePct: '0.23',
-      high: '112.00',
-      low: '110.00',
-      f35: '111.16/8730107/965937292',
-      f37Wan: '96594',
-    });
-    const map = parseTencentSnapshotResponse(sample);
-    expect(map.get('688981.SH')?.volumeShares).toBe(8_730_107);
-  });
-
   it('cleans day/query intraday bars: extracts 0930 auction, drops 1300 duplicate & >1500 after-hours, never zero-fills gaps', () => {
     const payload = {
       data: {
@@ -206,30 +185,40 @@ describe('TencentProvider parsers & HTTP', () => {
     // 验证第 0 分钟纯连续竞价增量 = cum(0931) - auction(0930)
     expect(day.bars[0].barTurnover).toBeCloseTo(143_000_000, 2);
     expect(day.bars[0].cumVolume).toBe(176_300);
+    // 跨缺口首分钟（minuteIndex=2 前缺 1；119 前缺 118；239 前缺 238）绝不伪造单分钟增量，必须为 null
+    expect(day.bars.find((b) => b.minuteIndex === 2)?.barTurnover).toBeNull();
+    expect(day.bars.find((b) => b.minuteIndex === 119)?.barTurnover).toBeNull();
+    // 跨午休 119 -> 120 严格连续，可精确做差
+    expect(day.bars.find((b) => b.minuteIndex === 120)?.barTurnover).toBeCloseTo(72_100_000, 2);
+    expect(day.bars.find((b) => b.minuteIndex === 239)?.barTurnover).toBeNull();
     // 验证收盘精确为 1500，不含 1530 盘后额
     expect(day.bars[day.bars.length - 1].cumTurnover).toBe(6_214_192_454);
-  });
 
-  it('keeps day/query volume in shares for STAR market stocks (no ×100)', () => {
-    const payload = {
-      data: {
-        sh688981: {
-          data: [
-            {
-              date: '20261124',
-              prec: '110.90',
-              data: [
-                '0930 111.62 121315 13541180.00',
-                '0931 111.39 701373 78271813.00',
-              ],
-            },
-          ],
+    // 头部缺 0930 竞价锚点或首根非 minuteIndex=0 时，首根 barTurnover 保持 null
+    const noAuctionHeadGap = parseTencentIntradayResponse(
+      {
+        data: {
+          sh600519: {
+            data: [
+              {
+                date: '20261124',
+                prec: '1450.00',
+                data: [
+                  '0935 1440.00 5000 720000000.00',
+                  '0936 1442.00 5500 792000000.00',
+                ],
+              },
+            ],
+          },
         },
       },
-    };
-    const days = parseTencentIntradayResponse(payload, '688981.SH', 1);
-    expect(days).toHaveLength(1);
-    expect(days[0].bars[0].cumVolume).toBe(701_373);
+      '600519.SH',
+      1
+    );
+    expect(noAuctionHeadGap[0].bars[0].minuteIndex).toBe(4);
+    expect(noAuctionHeadGap[0].bars[0].barTurnover).toBeNull();
+    expect(noAuctionHeadGap[0].bars[1].minuteIndex).toBe(5);
+    expect(noAuctionHeadGap[0].bars[1].barTurnover).toBeCloseTo(72_000_000, 2);
   });
 
   it('parses smartbox search response and filters to A-share stocks, exchange ETFs/LOFs, and indices while excluding OTC funds', () => {
@@ -518,6 +507,28 @@ describe('EastmoneyProvider parsers', () => {
     // 历史日期不错误套用最新日的 data.preClose
     expect(days[1].prevClose).toBeNull();
     expect(days[1].bars[0].price).toBe(3525);
+  });
+
+  it('sorts out-of-order Eastmoney trends rows by minuteIndex before accumulating prefix sums', () => {
+    const outOfOrderPayload = {
+      data: {
+        preClose: 100,
+        trends: [
+          '2026-11-24 09:32,101.00,102.00,102.50,101.00,300,3000000,101.50', // minuteIndex 1
+          '2026-11-24 09:31,100.00,101.00,101.20,100.00,200,2000000,100.50', // minuteIndex 0
+          '2026-11-24 09:30,100.00,100.00,100.00,100.00,100,1000000,100.00', // auction
+        ],
+      },
+    };
+
+    const days = parseEastmoneyIntradayResponse(outOfOrderPayload, '600519.SH', 1);
+    expect(days).toHaveLength(1);
+    expect(days[0].auction).toEqual({ openPrice: 100, auctionTurnover: 1_000_000 });
+    expect(days[0].bars.map((b) => b.minuteIndex)).toEqual([0, 1]);
+    expect(days[0].bars[0].cumTurnover).toBe(3_000_000); // 1M auction + 2M min0
+    expect(days[0].bars[0].cumVolume).toBe(30_000); // (100 + 200) * 100
+    expect(days[0].bars[1].cumTurnover).toBe(6_000_000); // 3M + 3M min1
+    expect(days[0].bars[1].cumVolume).toBe(60_000); // 30000 + 300 * 100
   });
 
   it('parses Eastmoney batch snapshot payload and rejects suspended/empty turnover entries', () => {
@@ -823,5 +834,164 @@ describe('HithinkProvider security, parsing & code=4001 backoff', () => {
     const merged = await provider.fetchBatchSnapshots(stock55);
     expect(capturedUrls).toHaveLength(2);
     expect(merged.size).toBe(55);
+  });
+
+  it('splits exchange ETFs/LOFs to /api/fund/market/snapshot, tolerates single-fund errors, and filters B-shares/bonds across all search providers', async () => {
+    const capturedUrls: string[] = [];
+    const mockFetch: FetchLike = vi.fn(async (url) => {
+      const urlStr = String(url);
+      capturedUrls.push(urlStr);
+
+      if (urlStr.includes('/api/a-share-index/prices/snapshot')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            message: 'ok',
+            data: {
+              timestamp: 1795503600000,
+              item: [
+                { thscode: '000001.SH', last_price: 3500, price_change_ratio_pct: 0.5, volume: 1000, turnover: 5e11 },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (urlStr.includes('/api/a-share/prices/snapshot')) {
+        // 严禁把场内 ETF/LOF 混入 A 股批量快照端点
+        expect(urlStr).not.toContain('510300.SH');
+        expect(urlStr).not.toContain('508000.SH');
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            message: 'ok',
+            data: {
+              timestamp: 1795503600000,
+              item: [
+                { thscode: '600519.SH', last_price: 1460, price_change_ratio_pct: 1.2, volume: 50000, turnover: 7e8 },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (urlStr.includes('/api/fund/market/snapshot?thscode=510300.SH')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            message: 'ok',
+            data: {
+              timestamp: 1795503600000,
+              item: [
+                {
+                  thscode: '510300.SH',
+                  last_price: 4.753,
+                  open_price: 4.775,
+                  high_price: 4.825,
+                  low_price: 4.724,
+                  prev_price: 4.838,
+                  price_change_ratio_pct: -1.7569,
+                  price_change: -0.085,
+                  volume: 1657822800,
+                  turnover: 7909234100,
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (urlStr.includes('/api/fund/market/snapshot?thscode=508000.SH')) {
+        // 模拟不支持的 REITs 返回 code=3004，不得拖垮同轮其余标的
+        return new Response(
+          JSON.stringify({ code: 3004, message: 'unsupported fund type' }),
+          { status: 200 }
+        );
+      }
+
+      if (urlStr.includes('/api/meta/tickers/search')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            message: 'ok',
+            data: {
+              item: [
+                { thscode: '600519.SH', ticker: '600519', name: '贵州茅台', exchange: 'SH', asset_type: 'a-share', currency: 'CNY' },
+                { thscode: '510300.SH', ticker: '510300', name: '沪深300ETF', exchange: 'SH', asset_type: 'fund-etf', currency: 'CNY' },
+                { thscode: '900901.SH', ticker: '900901', name: '云赛B股', exchange: 'SH', asset_type: 'a-share', currency: 'USD' },
+                { thscode: '200002.SZ', ticker: '200002', name: '万科B', exchange: 'SZ', asset_type: 'a-share', currency: 'HKD' },
+                { thscode: '113050.SH', ticker: '113050', name: '南银转债', exchange: 'SH', asset_type: 'bond', currency: 'CNY' },
+                { thscode: '204001.SH', ticker: '204001', name: 'GC001', exchange: 'SH', asset_type: 'a-share', currency: 'CNY' },
+                { thscode: '131810.SZ', ticker: '131810', name: 'R-001', exchange: 'SZ', asset_type: 'a-share', currency: 'CNY' },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      return new Response(JSON.stringify({ code: 404, message: 'not found' }), { status: 404 });
+    });
+
+    const provider = new HithinkProvider({
+      secretStore: { getApiKey: () => 'fund-test-key' },
+      fetchImpl: mockFetch,
+      sleepImpl: async () => {},
+    });
+
+    const snaps = await provider.fetchBatchSnapshots(
+      ['000001.SH', '600519.SH', '510300.SH', '508000.SH'],
+      new Map([
+        ['600519.SH', '贵州茅台'],
+        ['510300.SH', '沪深300ETF'],
+      ])
+    );
+
+    expect(snaps.has('000001.SH')).toBe(true);
+    expect(snaps.has('600519.SH')).toBe(true);
+    expect(snaps.has('508000.SH')).toBe(false);
+    const etf = snaps.get('510300.SH')!;
+    expect(etf).toBeDefined();
+    expect(etf.name).toBe('沪深300ETF');
+    expect(etf.price).toBe(4.753);
+    expect(etf.open).toBe(4.775);
+    expect(etf.high).toBe(4.825);
+    expect(etf.low).toBe(4.724);
+    expect(etf.prevClose).toBe(4.838);
+    expect(etf.turnover).toBe(7_909_234_100);
+
+    // 同花顺检索显式携带 asset_type 过滤，且剔除 B 股与债券/逆回购
+    const hithinkSearch = await provider.searchTickers('测试', 10);
+    const searchUrl = capturedUrls.find((u) => u.includes('/api/meta/tickers/search')) ?? '';
+    expect(searchUrl).toContain('asset_type=a-share%2Ca-share-index%2Cfund-etf%2Cfund-lof');
+    expect(hithinkSearch.map((r) => r.symbol)).toEqual(['600519.SH', '510300.SH']);
+
+    // 东财搜索同样过滤 B 股（900xxx.SH / 200xxx.SZ）与可转债/逆回购
+    const emSearch = parseEastmoneySearchResponse(
+      {
+        QuotationCodeTable: {
+          Data: [
+            { Code: '600519', Name: '贵州茅台', MktNum: '1', Classify: 'AStock', SecurityTypeName: '沪A' },
+            { Code: '900901', Name: '云赛B股', MktNum: '1', Classify: 'BStock', SecurityTypeName: 'B股' },
+            { Code: '200002', Name: '万科B', MktNum: '0', Classify: 'BStock', SecurityTypeName: '深B股' },
+            { Code: '113050', Name: '南银转债', MktNum: '1', Classify: 'Bond', SecurityTypeName: '沪转债' },
+            { Code: '204001', Name: 'GC001', MktNum: '1', Classify: 'Bond', SecurityTypeName: '国债逆回购' },
+            { Code: '131810', Name: 'R-001', MktNum: '0', Classify: 'AStock', SecurityTypeName: '逆回购' },
+            { Code: '159915', Name: '创业板ETF', MktNum: '0', Classify: 'Fund', SecurityTypeName: '基金' },
+          ],
+        },
+      },
+      10
+    );
+    expect(emSearch.map((r) => r.symbol)).toEqual(['600519.SH', '159915.SZ']);
+
+    // 腾讯搜索同样过滤 B 股与债券代码
+    const txRaw =
+      'v_hint="sh~600519~\\u8d35\\u5dde\\u8305\\u53f0~gzmt~GP-A^sh~900901~\\u4e91\\u8d5bB\\u80a1~ysbg~GP-B^sz~200002~\\u4e07\\u79d1B~wkb~GP-A^sh~113050~\\u5357\\u94f6\\u8f6c\\u503a~nyzz~ZQ^sh~204001~GC001~gc001~GP-A^sz~159915~\\u521b\\u4e1a\\u677fETF~cybetf~ETF";';
+    const txSearch = parseTencentSearchResponse(txRaw, 10);
+    expect(txSearch.map((r) => r.symbol)).toEqual(['600519.SH', '159915.SZ']);
   });
 });

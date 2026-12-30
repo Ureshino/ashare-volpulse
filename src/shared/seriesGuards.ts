@@ -1,17 +1,60 @@
-import type { SymbolMinuteBar } from '../core';
+import { resolveCybScopeGroup, type CybScopeGroup, type SymbolMinuteBar } from '../core';
 import type { IntradayBarRow, QuoteSnapshot } from './types';
 
-export type CybScopeGroup = 'tx_sina' | 'em_hithink';
+export type { CybScopeGroup };
 
 /**
- * 创业板指（399006.SZ）口径分组（docs/DATA_SOURCES.md §2.2）：
+ * 创业板指（399006.SZ）口径分组（docs/DATA_SOURCES.md §2.2 & docs/CUSTOM_PROVIDER.md）：
  * - 腾讯与新浪口径 100% 一致（创业板全市场股票）
  * - 东财与同花顺口径一致（含扩展统计口径，较腾讯/新浪高约 +1.13%）
+ * - 自定义 HTTP 数据源默认独立口径组 'custom'，也可按配置显式映射至 tx_sina / em_hithink
  */
-export function getCybScopeGroup(source: string | null | undefined): CybScopeGroup | null {
-  if (source === 'tencent' || source === 'sina') return 'tx_sina';
-  if (source === 'eastmoney' || source === 'hithink') return 'em_hithink';
-  return null;
+export function getCybScopeGroup(
+  source: string | null | undefined,
+  customCybScopeGroup: CybScopeGroup = 'custom'
+): CybScopeGroup | null {
+  return resolveCybScopeGroup(source, customCybScopeGroup);
+}
+
+/**
+ * 解析 399006.SZ 当日生效行情（实时快照 + 今日分时）的口径组及自身是否存在跨口径冲突。
+ */
+export function resolveActiveCybScopeGroup(params: {
+  symbol: string;
+  todayBars: readonly Pick<IntradayBarRow, 'source'>[];
+  liveSnap: Pick<QuoteSnapshot, 'source'> | null;
+  customCybScopeGroup?: CybScopeGroup;
+}): { group: CybScopeGroup | null; conflict: boolean } {
+  if (params.symbol !== '399006.SZ') {
+    return { group: null, conflict: false };
+  }
+  const customGroup = params.customCybScopeGroup ?? 'custom';
+  const groups = new Set<CybScopeGroup>();
+  let hasUnknownSource = false;
+  for (const bar of params.todayBars) {
+    const g = getCybScopeGroup(bar.source, customGroup);
+    if (g) {
+      groups.add(g);
+    } else if (bar.source) {
+      hasUnknownSource = true;
+    }
+  }
+  if (params.liveSnap) {
+    const g = getCybScopeGroup(params.liveSnap.source, customGroup);
+    if (g) {
+      groups.add(g);
+    } else if (params.liveSnap.source) {
+      hasUnknownSource = true;
+    }
+  }
+  if (groups.size > 1 || (hasUnknownSource && groups.size > 0)) {
+    return { group: null, conflict: true };
+  }
+  if (hasUnknownSource) {
+    return { group: null, conflict: false };
+  }
+  const [only] = [...groups];
+  return { group: only ?? null, conflict: false };
 }
 
 /**
@@ -23,20 +66,22 @@ export function hasCybCrossSourceMismatch(params: {
   todayBars: readonly Pick<IntradayBarRow, 'source'>[];
   prevBars: readonly Pick<IntradayBarRow, 'source'>[];
   liveSnap: Pick<QuoteSnapshot, 'source'> | null;
+  customCybScopeGroup?: CybScopeGroup;
 }): boolean {
   if (params.symbol !== '399006.SZ') return false;
+  const customGroup = params.customCybScopeGroup ?? 'custom';
   const groups = new Set<CybScopeGroup>();
 
   for (const bar of params.prevBars) {
-    const g = getCybScopeGroup(bar.source);
+    const g = getCybScopeGroup(bar.source, customGroup);
     if (g) groups.add(g);
   }
   for (const bar of params.todayBars) {
-    const g = getCybScopeGroup(bar.source);
+    const g = getCybScopeGroup(bar.source, customGroup);
     if (g) groups.add(g);
   }
   if (params.liveSnap) {
-    const g = getCybScopeGroup(params.liveSnap.source);
+    const g = getCybScopeGroup(params.liveSnap.source, customGroup);
     if (g) groups.add(g);
   }
 
@@ -54,7 +99,7 @@ export function toAggregatorBars(
     const prev = i > 0 ? bars[i - 1] : null;
     const isContiguous =
       bar.minuteIndex === 0 || (prev !== null && prev.minuteIndex === bar.minuteIndex - 1);
-    return isContiguous
+    return isContiguous && bar.barTurnover !== null
       ? {
           minuteIndex: bar.minuteIndex,
           cumTurnover: bar.cumTurnover,
@@ -65,4 +110,33 @@ export function toAggregatorBars(
           cumTurnover: bar.cumTurnover,
         };
   });
+}
+
+/**
+ * 检查有序分钟序列是否存在缺口（含头部缺 09:30、内部跳号或尾部截断）。
+ * 当 expectedLastClosedIndex < 0（如 09:30 第一分钟尚未闭合）时，空序列不视为缺口。
+ */
+export function hasSeriesGap(
+  bars: readonly { minuteIndex: number }[],
+  expectedLastClosedIndex: number | null
+): boolean {
+  if (bars.length === 0) {
+    return expectedLastClosedIndex !== null && expectedLastClosedIndex >= 0;
+  }
+  if (bars[0].minuteIndex > 0) {
+    return true;
+  }
+  for (let i = 1; i < bars.length; i++) {
+    if (bars[i].minuteIndex !== bars[i - 1].minuteIndex + 1) {
+      return true;
+    }
+  }
+  if (
+    expectedLastClosedIndex !== null &&
+    expectedLastClosedIndex >= 0 &&
+    bars[bars.length - 1].minuteIndex < expectedLastClosedIndex
+  ) {
+    return true;
+  }
+  return false;
 }

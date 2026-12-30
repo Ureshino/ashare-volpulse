@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ALL_INDEX_SYMBOLS, MARKET_TOTAL_SYMBOL } from '../../../shared/constants';
+import {
+  ALL_INDEX_SYMBOLS,
+  MARKET_TOTAL_SYMBOL,
+  PLUGIN_GLOBAL_MAX_BADGES_PER_SYMBOL,
+} from '../../../shared/constants';
+import type {
+  LivePluginBadgesPayload,
+  LivePluginOverlaysPayload,
+  PluginSemanticTone,
+} from '../../../shared/pluginTypes';
 import type {
   AlertDirection,
   AlertEventRow,
@@ -8,30 +17,41 @@ import type {
   DetailTab,
   MarketDashboardState,
   MonitorConfig,
+  UpdateState,
   WatchlistItemRow,
 } from '../../../shared/types';
-import { evaluateVolumePriceQuadrant } from '../../../core/volumePriceQuadrant';
 import {
+  formatBaselineCopy,
   formatClockTime,
   formatPhaseLabel,
   formatPrice,
+  formatProviderLabel,
   formatSignedPct,
   formatSignedTurnover,
   formatTurnover,
   formatVolumeState,
-  formatVolumePriceQuadrant,
-  formatDirectVolumePriceQuadrant,
   getSignedToneClass,
   resolveSymbolChangePct,
   resolveSymbolPrice,
+  resolveSymbolStatusBadge,
   resolveSymbolTurnover,
 } from '../utils/format';
+import { ZoomToast } from '../components/ZoomToast';
 import { AlertsPanel, type AlertHistoryScope } from './AlertsPanel';
 import { EnergyDualChart } from './EnergyDualChart';
-import { IntradayView } from './IntradayView';
-import { SettingsPanel } from './SettingsPanel';
+import {
+  ReplayConsolePanel,
+  shouldShowPostCloseReplayGuide,
+  type ReplayLaunchRequest,
+} from './ReplayConsolePanel';
+import {
+  DEFAULT_SETTINGS_SUBPAGE,
+  SettingsPanel,
+  type SettingsSubPage,
+} from './SettingsPanel';
+import { UpdateChangelogModal } from './UpdateChangelogModal';
 import { WatchlistPanel } from './WatchlistPanel';
-import { FusionPositionsPage } from './FusionPositionsPage';
+import { IntradayView } from './IntradayView';
 
 const MANAGED_INDEX_SET = new Set<string>(ALL_INDEX_SYMBOLS);
 
@@ -41,12 +61,24 @@ export function DetailView() {
   const [monitorConfig, setMonitorConfig] = useState<MonitorConfig | null>(null);
   const [watchlistRows, setWatchlistRows] = useState<WatchlistItemRow[]>([]);
   const [alerts, setAlerts] = useState<AlertEventRow[]>([]);
+  const [alertsLoadedScopeKey, setAlertsLoadedScopeKey] = useState<string | null>(null);
   const [alertScope, setAlertScope] = useState<AlertHistoryScope>('today');
-  const [activeTab, setActiveTab] = useState<DetailTab>('intraday');
+  const [activeTab, setActiveTab] = useState<DetailTab>('chart');
+  const [activeSettingsSubPage, setActiveSettingsSubPage] =
+    useState<SettingsSubPage>(DEFAULT_SETTINGS_SUBPAGE);
   const [selectedSymbol, setSelectedSymbol] = useState<string>(MARKET_TOTAL_SYMBOL);
+  const [replayLaunchRequest, setReplayLaunchRequest] = useState<ReplayLaunchRequest | null>(null);
+  const [pendingCleanupPromptSeq, setPendingCleanupPromptSeq] = useState<number>(0);
   const [bossKeyInput, setBossKeyInput] = useState<string>('Alt+Shift+A');
   const [bossKeyFeedback, setBossKeyFeedback] = useState<BossKeyStatus | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
+  const [pluginOverlays, setPluginOverlays] = useState<LivePluginOverlaysPayload | null>(null);
+  const [pluginBadges, setPluginBadges] = useState<LivePluginBadgesPayload | null>(null);
+  const [changelogModalOpen, setChangelogModalOpen] = useState<boolean>(false);
+  const [childModalOpen, setChildModalOpen] = useState<boolean>(false);
   const lastFocusSeqRef = useRef<number>(-1);
+  const lastCleanupPromptSeqRef = useRef<number>(0);
+  const launchSeqRef = useRef<number>(0);
   const lastSavedBossKeyRef = useRef<string | null>(null);
   const modalOpenRef = useRef<boolean>(false);
   const alertScopeRef = useRef<AlertHistoryScope>('today');
@@ -60,14 +92,13 @@ export function DetailView() {
   const loadAlerts = useCallback((scope?: AlertHistoryScope, tradeDate?: string) => {
     const resolvedScope = scope ?? alertScopeRef.current;
     const resolvedDate = resolvedScope === 'today' ? (tradeDate ?? activeTradeDateRef.current) : undefined;
+    const scopeKey = resolvedScope === 'all' ? '__ALL__' : (resolvedDate ?? '__TODAY_UNKNOWN__');
     void window.api
-      .getRecentAlerts(resolvedDate, 500)
+      .getRecentAlerts(resolvedDate, 150)
       .then((rows) => {
-        if (resolvedScope !== 'all') return rows;
-        const dates = [...new Set(rows.map((row) => row.tradeDate))].sort().reverse().slice(0, 3);
-        return rows.filter((row) => dates.includes(row.tradeDate));
+        setAlerts(rows);
+        setAlertsLoadedScopeKey(scopeKey);
       })
-      .then(setAlerts)
       .catch(() => {});
   }, []);
 
@@ -79,15 +110,20 @@ export function DetailView() {
   }, []);
 
   const handleModalOpenChange = useCallback((open: boolean) => {
-    modalOpenRef.current = open;
-    void window.api.setDetailModalOpen(open).catch(() => {});
+    setChildModalOpen(open);
   }, []);
 
   useEffect(() => {
-    if (activeTab !== 'watchlist' && modalOpenRef.current) {
-      handleModalOpenChange(false);
+    if (activeTab !== 'watchlist' && activeTab !== 'settings' && childModalOpen) {
+      setChildModalOpen(false);
     }
-  }, [activeTab, handleModalOpenChange]);
+  }, [activeTab, childModalOpen]);
+
+  useEffect(() => {
+    const effectiveOpen = childModalOpen || changelogModalOpen;
+    modalOpenRef.current = effectiveOpen;
+    void window.api.setDetailModalOpen(effectiveOpen).catch(() => {});
+  }, [childModalOpen, changelogModalOpen]);
 
   useEffect(() => {
     loadAlerts(alertScope, activeTradeDate);
@@ -102,6 +138,13 @@ export function DetailView() {
         lastFocusSeqRef.current = next.detailFocusSeq;
         setActiveTab(next.activeDetailTab);
         setSelectedSymbol(next.activeDetailSymbol);
+      }
+
+      if (next.cleanupPromptSeq > lastCleanupPromptSeqRef.current) {
+        lastCleanupPromptSeqRef.current = next.cleanupPromptSeq;
+        setActiveTab('settings');
+        setActiveSettingsSubPage('system');
+        setPendingCleanupPromptSeq(next.cleanupPromptSeq);
       }
 
       if (isInitial || next.settings.bossKey !== lastSavedBossKeyRef.current) {
@@ -124,6 +167,22 @@ export function DetailView() {
         if (initial) setMarket(initial);
       })
       .catch(() => {});
+    void window.api
+      .getUpdateState()
+      .then(setUpdateState)
+      .catch(() => {});
+    void window.api
+      .getLivePluginOverlays?.()
+      .then((initial) => {
+        if (initial) setPluginOverlays(initial);
+      })
+      .catch(() => {});
+    void window.api
+      .getLivePluginBadges?.()
+      .then((initial) => {
+        if (initial) setPluginBadges(initial);
+      })
+      .catch(() => {});
     loadWatchlist();
 
     const unsubMarket = window.api.onMarketStateUpdated((next) => {
@@ -141,6 +200,12 @@ export function DetailView() {
     });
     const unsubShell = window.api.onShellStateUpdated((next) => applyShellState(next, false));
     const unsubMonitor = window.api.onMonitorConfigUpdated(setMonitorConfig);
+    const unsubUpdate = window.api.onUpdateStateUpdated((next) => {
+      setUpdateState(next);
+      if (!next.hasUpdate || !next.release) {
+        setChangelogModalOpen(false);
+      }
+    });
     const unsubAlert = window.api.onAlertTriggered((payload) => {
       const scope = alertScopeRef.current;
       const tradeDate = activeTradeDateRef.current;
@@ -148,6 +213,12 @@ export function DetailView() {
         return;
       }
       setAlerts((prev) => [payload, ...prev.filter((item) => item.id !== payload.id)].slice(0, 150));
+    });
+    const unsubPluginOverlays = window.api.onPluginOverlaysUpdated?.((next) => {
+      setPluginOverlays(next);
+    });
+    const unsubPluginBadges = window.api.onPluginBadgesUpdated?.((next) => {
+      setPluginBadges(next);
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -161,7 +232,10 @@ export function DetailView() {
       unsubMarket();
       unsubShell();
       unsubMonitor();
+      unsubUpdate();
       unsubAlert();
+      unsubPluginOverlays?.();
+      unsubPluginBadges?.();
       window.removeEventListener('keydown', onKeyDown);
       if (modalOpenRef.current) {
         modalOpenRef.current = false;
@@ -232,16 +306,62 @@ export function DetailView() {
 
   const handleJumpToChart = (symbol: string) => {
     setSelectedSymbol(symbol);
-    setActiveTab('intraday');
+    setActiveTab('chart');
   };
 
-  // 分时线页签没有「沪深两市」聚合口径的逐笔价格：切到该页签（或从 HUD 默认进入）时
-  // 若仍停留在聚合口径，自动切到首个指数，避免打开即空图
-  useEffect(() => {
-    if (activeTab !== 'intraday' || selectedSymbol !== MARKET_TOTAL_SYMBOL) return;
-    const firstIndex = market?.indices[0]?.symbol;
-    if (firstIndex) setSelectedSymbol(firstIndex);
-  }, [activeTab, selectedSymbol, market]);
+  const handleJumpToReplayConsole = () => {
+    launchSeqRef.current += 1;
+    setReplayLaunchRequest({
+      symbol: selectedSymbol,
+      tradeDate: market?.status.tradeDate ?? null,
+      seq: launchSeqRef.current,
+    });
+    setActiveTab('replay');
+  };
+
+  const handleLaunchRequestConsumed = useCallback((seq: number) => {
+    setReplayLaunchRequest((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
+  const handleCleanupPromptConsumed = useCallback((seq: number) => {
+    setPendingCleanupPromptSeq((prev) => (prev === seq ? 0 : prev));
+  }, []);
+
+  const handleCheckUpdates = useCallback(() => {
+    void window.api.checkForUpdates().then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handleToggleAutoCheckUpdate = useCallback((enabled: boolean) => {
+    void window.api.setAutoCheckUpdate(enabled).then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handleStartUpdateDownload = useCallback(() => {
+    void window.api.startUpdateDownload().then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handlePauseUpdateDownload = useCallback(() => {
+    void window.api.pauseUpdateDownload().then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handleCancelUpdateDownload = useCallback(() => {
+    void window.api.cancelUpdateDownload().then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handleApplyUpdateInstall = useCallback(() => {
+    void window.api.applyUpdateInstall().then(setUpdateState).catch(() => {});
+  }, []);
+
+  const handleOpenUpdateDownloadFolder = useCallback(() => {
+    void window.api.openUpdateDownloadFolder().catch(() => {});
+  }, []);
+
+  const handleOpenExternalUrl = useCallback((url: string) => {
+    void window.api.openExternalUrl(url).catch(() => {});
+  }, []);
+
+  const handleDismissLastUpdateError = useCallback(() => {
+    void window.api.dismissLastUpdateError().then(setUpdateState).catch(() => {});
+  }, []);
 
   const handleMarkAlertRead = useCallback(
     (id: number) => {
@@ -314,43 +434,28 @@ export function DetailView() {
       ? market?.marketTotal.degradedReason ?? null
       : selectedSnapshot?.degradedReason ?? null;
 
-  const volBadge = formatVolumeState(metrics?.volumeState, selectedSnapshot?.quote?.changePct);
-  const quadrantBadge = formatDirectVolumePriceQuadrant(metrics?.volumeState, selectedSnapshot?.quote?.changePct, selectedSnapshot?.degraded) ?? formatVolumePriceQuadrant(evaluateVolumePriceQuadrant({ volumeState: metrics?.volumeState, price: selectedSnapshot?.quote?.price, changePct: selectedSnapshot?.quote?.changePct, prevClose: selectedSnapshot?.quote?.prevClose, degraded: selectedSnapshot?.degraded }));
-
-  /** 标的切换胶囊：沪深两市 + 四大指数 + 全部自选股（分时能量页与分时线页共用） */
-  const symbolPills = (
-    <div className="symbol-pills">
-      {activeTab !== 'intraday' && (
-        <button
-          type="button"
-          className={`pill-btn ${selectedSymbol === MARKET_TOTAL_SYMBOL ? 'active' : ''}`}
-          onClick={() => setSelectedSymbol(MARKET_TOTAL_SYMBOL)}
-        >
-          沪深两市
-        </button>
-      )}
-      {(market?.indices ?? []).map((idx) => (
-        <button
-          key={idx.symbol}
-          type="button"
-          className={`pill-btn ${selectedSymbol === idx.symbol ? 'active' : ''}`}
-          onClick={() => setSelectedSymbol(idx.symbol)}
-        >
-          {idx.name} ({idx.scope ?? '指数'})
-        </button>
-      ))}
-      {(market?.watchlist ?? []).map((stock) => (
-        <button
-          key={stock.symbol}
-          type="button"
-          className={`pill-btn pill-stock ${selectedSymbol === stock.symbol ? 'active' : ''}`}
-          onClick={() => setSelectedSymbol(stock.symbol)}
-        >
-          {stock.name}
-        </button>
-      ))}
-    </div>
-  );
+  const volBadge = formatVolumeState(metrics?.volumeState);
+  const activeBaselineMeta =
+    selectedSymbol === MARKET_TOTAL_SYMBOL
+      ? market?.marketTotal.baselineMeta ?? null
+      : selectedSnapshot?.baselineMeta ?? null;
+  const baselineCopy = formatBaselineCopy(activeBaselineMeta);
+  const symbolStatusBadge =
+    selectedSymbol === MARKET_TOTAL_SYMBOL
+      ? null
+      : resolveSymbolStatusBadge(selectedSnapshot, { stale: Boolean(market?.status.stale) });
+  const todayAlertsCount = activeTradeDate
+    ? alerts.filter((item) => item.tradeDate === activeTradeDate).length
+    : 0;
+  const alertsReady =
+    alertsLoadedScopeKey === '__ALL__' ||
+    (Boolean(activeTradeDate) && alertsLoadedScopeKey === activeTradeDate);
+  const showPostCloseGuide = shouldShowPostCloseReplayGuide({
+    market,
+    isCliReplay: Boolean(replay),
+    todayAlertsCount,
+    alertsReady,
+  });
 
   return (
     <div className="detail-viewport">
@@ -375,19 +480,19 @@ export function DetailView() {
           <div className="detail-tabs no-drag">
             <button
               type="button"
-              className={`tab-btn ${activeTab === 'intraday' ? 'active' : ''}`}
-              onClick={() => setActiveTab('intraday')}
-            >
-              分时线
-            </button>
-            <button
-              type="button"
               className={`tab-btn ${activeTab === 'chart' ? 'active' : ''}`}
               onClick={() => setActiveTab('chart')}
             >
               分时能量
             </button>
-              <button type="button" className={`tab-btn ${activeTab === 'fusion' ? 'active' : ''}`} onClick={() => setActiveTab('fusion')}>Fusion 持仓</button>
+            <button type="button" className={`tab-btn ${activeTab === 'intradayLine' ? 'active' : ''}`} onClick={() => setActiveTab('intradayLine')}>分时线</button>
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === 'replay' ? 'active' : ''}`}
+              onClick={() => setActiveTab('replay')}
+            >
+              复盘回放
+            </button>
             <button
               type="button"
               className={`tab-btn ${activeTab === 'watchlist' ? 'active' : ''}`}
@@ -431,23 +536,41 @@ export function DetailView() {
           </div>
         </header>
 
-        <main className="detail-body">
-          {activeTab === 'intraday' && (
-            <>
-              {symbolPills}
-              <IntradayView
-                symbol={selectedSymbol}
-                snapshot={selectedSnapshot}
-                displayName={displayName}
-                status={market?.status ?? null}
-              />
-            </>
-          )}
-
+        <main className={`detail-body ${activeTab === 'settings' ? 'detail-body-settings' : ''}`}>
           {activeTab === 'chart' && (
             <>
+
+
               {/* 标的切换胶囊：沪深两市 + 四大指数 + 全部自选股 */}
-              {symbolPills}
+              <div className="symbol-pills">
+                <button
+                  type="button"
+                  className={`pill-btn ${selectedSymbol === MARKET_TOTAL_SYMBOL ? 'active' : ''}`}
+                  onClick={() => setSelectedSymbol(MARKET_TOTAL_SYMBOL)}
+                >
+                  沪深两市
+                </button>
+                {(market?.indices ?? []).map((idx) => (
+                  <button
+                    key={idx.symbol}
+                    type="button"
+                    className={`pill-btn ${selectedSymbol === idx.symbol ? 'active' : ''}`}
+                    onClick={() => setSelectedSymbol(idx.symbol)}
+                  >
+                    {idx.name} ({idx.scope ?? '指数'})
+                  </button>
+                ))}
+                {(market?.watchlist ?? []).map((stock) => (
+                  <button
+                    key={stock.symbol}
+                    type="button"
+                    className={`pill-btn pill-stock ${selectedSymbol === stock.symbol ? 'active' : ''}`}
+                    onClick={() => setSelectedSymbol(stock.symbol)}
+                  >
+                    {stock.name}
+                  </button>
+                ))}
+              </div>
 
               {/* 顶部关键指标卡 */}
               <section className="panel-card compact-card">
@@ -466,14 +589,63 @@ export function DetailView() {
                         </span>
                       </span>
                     )}
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    {targetDegraded && (
-                      <span className="badge badge-warn" title={targetDegradedReason ?? ''}>
-                        降级
+                    {(pluginBadges?.bySymbol?.[selectedSymbol] ?? [])
+                      .slice(0, PLUGIN_GLOBAL_MAX_BADGES_PER_SYMBOL)
+                      .map((pb, idx) => {
+                        const toneClass: Record<PluginSemanticTone, string> = {
+                          up: 'badge-up',
+                          down: 'badge-down',
+                          warn: 'badge-warn',
+                          accent: 'badge-unread',
+                          neutral: 'badge-flat',
+                        };
+                        return (
+                          <span
+                            key={`${pb.pluginId}-${idx}`}
+                            className={`badge badge-compact ${toneClass[pb.tone]}`}
+                            style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                            title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                          >
+                            {pb.text}
+                          </span>
+                        );
+                      })}
+                    {pluginOverlays?.stale && (
+                      <span className="badge badge-compact badge-warn" title="插件评估超时或子进程重启中，暂保留上一帧叠加层">
+                        插件陈旧
                       </span>
                     )}
-                    {quadrantBadge ? <span className={`badge quadrant-badge quadrant-${quadrantBadge.label === '放量上涨' ? 'strong-up' : quadrantBadge.label === '缩量下跌' ? 'strong-down' : quadrantBadge.tone}`} title="量价四象限">{quadrantBadge.label}</span> : <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    {baselineCopy.badgeLabel && (
+                      <span
+                        className={`badge ${baselineCopy.isFallback ? 'badge-warn' : 'badge-flat'}`}
+                        title={
+                          baselineCopy.isMultiDay && activeBaselineMeta?.sampleDates.length
+                            ? `均值样本日：${activeBaselineMeta.sampleDates.join(' / ')}`
+                            : '本地完整历史日不足 2 日，自动回退上一交易日基线'
+                        }
+                      >
+                        {baselineCopy.badgeLabel}
+                      </span>
+                    )}
+                    {symbolStatusBadge ? (
+                      <span
+                        className={`badge ${symbolStatusBadge.badgeClass}`}
+                        title={symbolStatusBadge.title}
+                      >
+                        {symbolStatusBadge.label}
+                      </span>
+                    ) : (
+                      <>
+                        {targetDegraded && (
+                          <span className="badge badge-warn" title={targetDegradedReason ?? ''}>
+                            降级
+                          </span>
+                        )}
+                        <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>
+                      </>
+                    )}
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -494,7 +666,7 @@ export function DetailView() {
                     </div>
                   </div>
                   <div className="metric-item">
-                    <div className="metric-label">较昨日同期</div>
+                    <div className="metric-label">{baselineCopy.comparisonLabel}</div>
                     <div
                       className={`metric-value ${getSignedToneClass(metrics?.cumRatioPct)}`}
                     >
@@ -529,20 +701,53 @@ export function DetailView() {
                 </div>
               </section>
 
+              {/* 盘后/休市无实盘告警时的独立复盘回放引导 */}
+              {showPostCloseGuide && (
+                <div className="replay-guide-banner">
+                  <span>
+                    当前为盘后/休市复盘视图，当日暂未录制到实盘急缩放告警。可前往独立回放控制台，按配置推演全天放缩三角并自由回放：
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-accent"
+                    onClick={handleJumpToReplayConsole}
+                  >
+                    前往复盘回放 →
+                  </button>
+                </div>
+              )}
+
               {/* ECharts 上下联动双图 */}
               <section className="panel-card chart-panel-card">
                 <EnergyDualChart
                   market={market}
                   symbol={selectedSymbol}
                   alerts={alerts}
+                  pluginOverlay={pluginOverlays?.bySymbol?.[selectedSymbol] ?? null}
                   slopeWindow={metrics?.slopeWindow ?? monitorConfig?.slopeWindow ?? 5}
+                  expandThresholdPct={monitorConfig?.expandThresholdPct}
+                  shrinkThresholdPct={monitorConfig?.shrinkThresholdPct}
+                  uiZoomFactor={shell?.settings.uiZoomFactor}
                 />
                 <div className="chart-meta-bar">
                   <span>
-                    交易日：{market?.status.tradeDate ?? '—'} vs 基线日：
-                    {market?.status.prevTradeDate ?? '—'} · 快照源：
-                    {market?.status.activeSnapshotProvider ?? '—'} · 分时源：
-                    {market?.status.activeIntradayProvider ?? '—'} · 更新：
+                    交易日：{market?.status.tradeDate ?? '—'} vs{' '}
+                    {baselineCopy.isMultiDay
+                      ? `${baselineCopy.comparisonLabel}（${activeBaselineMeta?.sampleDates.join(' / ') ?? '—'}）`
+                      : baselineCopy.isFallback
+                        ? `${baselineCopy.comparisonLabel}（${market?.status.prevTradeDate ?? '—'}）`
+                        : `基线日：${market?.status.prevTradeDate ?? '—'}`}{' '}
+                    · 快照源：
+                    {formatProviderLabel(
+                      market?.status.activeSnapshotProvider,
+                      market?.status.customProviderDisplayName
+                    )}{' '}
+                    · 分时源：
+                    {formatProviderLabel(
+                      market?.status.activeIntradayProvider,
+                      market?.status.customProviderDisplayName
+                    )}{' '}
+                    · 更新：
                     {formatClockTime(market?.status.lastUpdatedAt)}
                   </span>
                   {market?.status.degradedReasons.length ? (
@@ -555,6 +760,18 @@ export function DetailView() {
             </>
           )}
 
+          {activeTab === 'intradayLine' && <IntradayView symbol={selectedSymbol} snapshot={selectedSnapshot} displayName={displayName} status={market?.status ?? null} market={market} onSymbolChange={setSelectedSymbol} />}
+
+          {activeTab === 'replay' && (
+            <ReplayConsolePanel
+              monitorConfig={monitorConfig}
+              uiZoomFactor={shell?.settings.uiZoomFactor}
+              launchRequest={replayLaunchRequest}
+              onLaunchRequestConsumed={handleLaunchRequestConsumed}
+              onMonitorConfigApplied={(next) => setMonitorConfig(next)}
+            />
+          )}
+
           {activeTab === 'watchlist' && (
             <WatchlistPanel
               watchlistRows={watchlistRows}
@@ -565,7 +782,6 @@ export function DetailView() {
               onModalOpenChange={handleModalOpenChange}
             />
           )}
-          {activeTab === 'fusion' && <FusionPositionsPage market={market} onJumpToChart={handleJumpToChart} />}
 
           {activeTab === 'alerts' && (
             <AlertsPanel
@@ -588,16 +804,47 @@ export function DetailView() {
             <SettingsPanel
               shell={shell}
               monitorConfig={monitorConfig}
+              watchlistRows={watchlistRows}
+              updateState={updateState}
               bossKeyInput={bossKeyInput}
               bossKeyFeedback={bossKeyFeedback}
+              cleanupPromptSeq={pendingCleanupPromptSeq}
+              activeSubPage={activeSettingsSubPage}
+              onSubPageChange={setActiveSettingsSubPage}
+              onCleanupPromptConsumed={handleCleanupPromptConsumed}
               onBossKeyInputChange={setBossKeyInput}
               onSaveBossKey={handleSaveBossKey}
               onKeepCurrentBossKey={handleKeepCurrentBossKey}
               onMonitorConfigUpdated={(next) => setMonitorConfig(next)}
+              onModalOpenChange={handleModalOpenChange}
+              onOpenUpdateChangelog={() => setChangelogModalOpen(true)}
+              onCheckUpdates={handleCheckUpdates}
+              onToggleAutoCheckUpdate={handleToggleAutoCheckUpdate}
+              onStartUpdateDownload={handleStartUpdateDownload}
+              onPauseUpdateDownload={handlePauseUpdateDownload}
+              onCancelUpdateDownload={handleCancelUpdateDownload}
+              onApplyUpdateInstall={handleApplyUpdateInstall}
+              onOpenUpdateDownloadFolder={handleOpenUpdateDownloadFolder}
+              onOpenExternalUrl={handleOpenExternalUrl}
+              onDismissLastUpdateError={handleDismissLastUpdateError}
             />
           )}
         </main>
       </div>
+
+      {changelogModalOpen && updateState?.release && (
+        <UpdateChangelogModal
+          updateState={updateState}
+          onClose={() => setChangelogModalOpen(false)}
+          onStartDownload={handleStartUpdateDownload}
+          onPauseDownload={handlePauseUpdateDownload}
+          onCancelDownload={handleCancelUpdateDownload}
+          onApplyInstall={handleApplyUpdateInstall}
+          onOpenDownloadFolder={handleOpenUpdateDownloadFolder}
+          onOpenExternalUrl={handleOpenExternalUrl}
+        />
+      )}
+      <ZoomToast />
     </div>
   );
 }

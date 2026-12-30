@@ -1,4 +1,14 @@
-import type { AlertDirection } from '../../../shared/types';
+import {
+  isThresholdAlertEventType,
+  resolveThresholdAlertTone,
+} from '../../../core/thresholdAlertEngine';
+import type { AlertDirection, AlertDispatchPayload } from '../../../shared/types';
+
+export type AlertSoundPattern = AlertDirection | 'THRESHOLD_UP' | 'THRESHOLD_DOWN';
+
+export type AlertSoundTarget =
+  | AlertSoundPattern
+  | Pick<AlertDispatchPayload, 'eventType' | 'direction' | 'thresholdMeta' | 'pluginMeta'>;
 
 let sharedAudioContext: AudioContext | null = null;
 
@@ -23,12 +33,13 @@ interface ToneStep {
 }
 
 /**
- * 三种方向区分音色设计：
+ * 急放 / 急缩 / 阈值提醒区分音色设计：
  * - SURGE（急放）：上行明快三连脉冲（D5 → A5 → D6），快速上升感
  * - SHRINK（急缩）：下行沉稳双音（A4 → D4），低沉收敛感
- * - PULLBACK（当日回踩到位）：温和两段缓升（E5 → G5），提示「支撑确认」而非放量急动
+ * - THRESHOLD_UP（里程碑 / 预测高于 / 价格上破 / 涨幅达到）：清脆钟声双音（C6 → E6）
+ * - THRESHOLD_DOWN（预测低于 / 价格下破 / 跌幅达到）：沉稳提醒双音（F4 → C4）
  */
-export const ALERT_TONE_PATTERNS: Record<AlertDirection, readonly ToneStep[]> = {
+export const ALERT_TONE_PATTERNS: Record<AlertSoundPattern, readonly ToneStep[]> = {
   SURGE: [
     { frequency: 587.33, startOffsetSec: 0, durationSec: 0.085, type: 'triangle', peakGain: 0.16 },
     { frequency: 880.0, startOffsetSec: 0.095, durationSec: 0.085, type: 'triangle', peakGain: 0.18 },
@@ -38,11 +49,30 @@ export const ALERT_TONE_PATTERNS: Record<AlertDirection, readonly ToneStep[]> = 
     { frequency: 440.0, startOffsetSec: 0, durationSec: 0.12, type: 'sine', peakGain: 0.16 },
     { frequency: 293.66, startOffsetSec: 0.14, durationSec: 0.19, type: 'sine', peakGain: 0.18 },
   ],
-  PULLBACK: [
-    { frequency: 659.25, startOffsetSec: 0, durationSec: 0.1, type: 'sine', peakGain: 0.14 },
-    { frequency: 783.99, startOffsetSec: 0.12, durationSec: 0.16, type: 'sine', peakGain: 0.16 },
+  THRESHOLD_UP: [
+    { frequency: 1046.5, startOffsetSec: 0, durationSec: 0.11, type: 'sine', peakGain: 0.17 },
+    { frequency: 1318.51, startOffsetSec: 0.13, durationSec: 0.2, type: 'sine', peakGain: 0.19 },
+  ],
+  THRESHOLD_DOWN: [
+    { frequency: 349.23, startOffsetSec: 0, durationSec: 0.11, type: 'triangle', peakGain: 0.15 },
+    { frequency: 261.63, startOffsetSec: 0.13, durationSec: 0.21, type: 'triangle', peakGain: 0.16 },
   ],
 };
+
+/** 将多态告警事件或音色标识解析为播放模式 */
+export function resolveAlertSoundPattern(target: AlertSoundTarget): AlertSoundPattern {
+  if (typeof target === 'string') {
+    return target;
+  }
+  if (target.eventType === 'PLUGIN_SIGNAL') {
+    return target.pluginMeta?.tone === 'down' ? 'THRESHOLD_DOWN' : 'THRESHOLD_UP';
+  }
+  if (isThresholdAlertEventType(target.eventType)) {
+    const tone = target.thresholdMeta?.tone ?? resolveThresholdAlertTone(target.eventType);
+    return tone === 'down' ? 'THRESHOLD_DOWN' : 'THRESHOLD_UP';
+  }
+  return target.direction === 'SHRINK' ? 'SHRINK' : 'SURGE';
+}
 
 const RESUME_TIMEOUT_MS = 500;
 
@@ -69,8 +99,8 @@ export function resetAudioContextForTest(): void {
   sharedAudioContext = null;
 }
 
-/** 播放区分急放 / 急缩的短提示音；静音态不发声 */
-export async function playAlertSound(direction: AlertDirection, muted: boolean): Promise<boolean> {
+/** 播放区分急放 / 急缩 / 阈值提醒的短提示音；静音态不发声 */
+export async function playAlertSound(target: AlertSoundTarget, muted: boolean): Promise<boolean> {
   if (muted) return false;
   const ctx = getAudioContext();
   if (!ctx) return false;
@@ -80,7 +110,8 @@ export async function playAlertSound(direction: AlertDirection, muted: boolean):
     if (!ready) return false;
 
     const baseTime = ctx.currentTime + 0.01;
-    const steps = ALERT_TONE_PATTERNS[direction];
+    const pattern = resolveAlertSoundPattern(target);
+    const steps = ALERT_TONE_PATTERNS[pattern];
 
     for (const step of steps) {
       const osc = ctx.createOscillator();

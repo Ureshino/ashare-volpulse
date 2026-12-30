@@ -3,7 +3,7 @@
  * Phase 6：基于本地 SQLite 真实录制交易日数据的 09:25 → 15:00 全天回放验证脚本。
  *
  * 用法：
- *   node scripts/verify-replay.mjs [--db <path-to-sqlite>] [--date YYYY-MM-DD]
+ *   node scripts/verify-replay.mjs [--db <path-to-sqlite>] [--date YYYY-MM-DD] [--baseline prev_day|avg_5d]
  *
  * 默认查找 %APPDATA%\ashare-volpulse\ashare-volpulse.sqlite（若不存在则回退查找旧路径 %APPDATA%\a-share-monitor\a-share-monitor.sqlite）。
  * 严格遵循 Phase 6 约束：
@@ -31,6 +31,7 @@ const projectRoot = path.resolve(__dirname, '..');
 function parseCli(argv) {
   let dbPath = null;
   let tradeDate = null;
+  let baselineMode = null;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--db' && argv[i + 1]) {
@@ -41,7 +42,14 @@ function parseCli(argv) {
       tradeDate = argv[++i];
     } else if (arg.startsWith('--date=')) {
       tradeDate = arg.slice('--date='.length);
+    } else if (arg === '--baseline' && argv[i + 1]) {
+      baselineMode = argv[++i];
+    } else if (arg.startsWith('--baseline=')) {
+      baselineMode = arg.slice('--baseline='.length);
     }
+  }
+  if (baselineMode !== null && baselineMode !== 'prev_day' && baselineMode !== 'avg_5d') {
+    throw new Error(`非法的 --baseline 参数：${baselineMode}（仅支持 prev_day 或 avg_5d）`);
   }
   if (!dbPath) {
     const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
@@ -51,7 +59,7 @@ function parseCli(argv) {
       ? primaryDbPath
       : legacyDbPath;
   }
-  return { dbPath, tradeDate };
+  return { dbPath, tradeDate, baselineMode };
 }
 
 function hydrateMemoryDatabaseFromReadOnlySource(sourceDb, memDb) {
@@ -128,7 +136,9 @@ function hydrateMemoryDatabaseFromReadOnlySource(sourceDb, memDb) {
 }
 
 async function main() {
-  const { dbPath, tradeDate: requestedDate } = parseCli(process.argv.slice(2));
+  const { dbPath, tradeDate: requestedDate, baselineMode: requestedBaseline } = parseCli(
+    process.argv.slice(2)
+  );
   if (!fs.existsSync(dbPath)) {
     console.error(`[verify-replay] 未找到本地录制数据库：${dbPath}`);
     process.exit(1);
@@ -151,7 +161,9 @@ async function main() {
       AlertEngine,
       aggregateMarketTotalAuction,
       aggregateMarketTotalSeries,
+      createBaselineMeta,
       evaluateEnergy,
+      formatBaselineCopy,
       minuteIndexToLabel,
       shanghaiToTimestampMs,
     } = await viteServer.ssrLoadModule('/src/core/index.ts');
@@ -161,6 +173,9 @@ async function main() {
     const { AppDatabase } = await viteServer.ssrLoadModule('/src/main/storage/database.ts');
     const { MonitorSettingsStore } = await viteServer.ssrLoadModule(
       '/src/main/storage/monitorSettingsStore.ts'
+    );
+    const { loadMarketTotalMultiDayBaseline } = await viteServer.ssrLoadModule(
+      '/src/main/storage/baselineLoader.ts'
     );
     const { loadMarketTotalPredictionProfile } = await viteServer.ssrLoadModule(
       '/src/main/storage/predictionProfileLoader.ts'
@@ -173,6 +188,7 @@ async function main() {
     hydrateMemoryDatabaseFromReadOnlySource(sourceDb, memDb);
 
     const monitorConfig = new MonitorSettingsStore(memDb).load();
+    const baselineMode = requestedBaseline ?? monitorConfig.baselineMode;
     const energyConfig = {
       expandThresholdPct: monitorConfig.expandThresholdPct,
       shrinkThresholdPct: monitorConfig.shrinkThresholdPct,
@@ -193,6 +209,7 @@ async function main() {
       database: memDb,
       tradeDate: requestedDate,
       stepIntervalMs: 0,
+      baselineMode,
       energyConfig,
       alertConfig,
     });
@@ -223,6 +240,16 @@ async function main() {
         : []),
     ]);
     const predictionProfile = loadMarketTotalPredictionProfile(memDb, summary.tradeDate);
+    const multiDayBaseline =
+      baselineMode === 'avg_5d' ? loadMarketTotalMultiDayBaseline(memDb, summary.tradeDate) : null;
+    const baselineMeta = createBaselineMeta({
+      requestedMode: baselineMode,
+      multiDayBaseline,
+      prevTradeDate: summary.prevTradeDate,
+      hasPrevDayData: prevAgg.bars.length > 0,
+    });
+    const usingMultiDay = baselineMeta.effectiveMode === 'avg_5d' && multiDayBaseline !== null;
+    const baselineLabel = formatBaselineCopy(baselineMeta).alertTag;
 
     const offlineAlertEngine = new AlertEngine(alertConfig);
     const offlineMarketTotalAlerts = [];
@@ -237,6 +264,8 @@ async function main() {
       const metrics = evaluateEnergy({
         todaySeries: todayAgg.bars,
         prevSeries: prevAgg.bars,
+        baselineSeries: usingMultiDay ? multiDayBaseline.bars : undefined,
+        baselineAuctionTurnover: usingMultiDay ? multiDayBaseline.auctionTurnover : undefined,
         minuteIndex: m,
         currentTodayCumTurnover: shCur.cumTurnover + szCur.cumTurnover,
         elapsedSeconds: 60,
@@ -254,16 +283,27 @@ async function main() {
         tradeDate: summary.tradeDate,
         timestampMs: shanghaiToTimestampMs(summary.tradeDate, hh, mm, 59),
         metrics,
-        degraded: prevAgg.bars.length === 0,
+        degraded: !usingMultiDay && prevAgg.bars.length === 0,
+        baselineLabel,
       });
-      if (res.triggered && res.direction) {
-        offlineMarketTotalAlerts.push({ minuteIndex: m, direction: res.direction });
+      if (res.triggered && res.direction && res.event) {
+        offlineMarketTotalAlerts.push({
+          minuteIndex: m,
+          direction: res.direction,
+          message: res.event.message,
+        });
       }
     }
 
     const replayMarketTotalAlerts = summary.triggeredAlerts
       .filter((a) => a.symbol === MARKET_TOTAL_SYMBOL)
-      .map((a) => ({ minuteIndex: a.minuteIndex, direction: a.direction }));
+      .map((a) => ({
+        minuteIndex: a.minuteIndex,
+        direction: a.direction,
+        message: a.message.startsWith(`${REPLAY_ALERT_PREFIX} `)
+          ? a.message.slice(`${REPLAY_ALERT_PREFIX} `.length)
+          : a.message,
+      }));
 
     const offlineParityMatch =
       JSON.stringify(replayMarketTotalAlerts) === JSON.stringify(offlineMarketTotalAlerts);
@@ -278,16 +318,17 @@ async function main() {
       alertCountDiskBefore === alertCountDiskAfter &&
       sourceStatBefore.mtimeMs === sourceStatAfter.mtimeMs;
 
-    const fullDayComplete =
-      shToday.length === 240 &&
-      szToday.length === 240 &&
-      shPrev.length === 240 &&
-      szPrev.length === 240;
+    const baselineComplete = usingMultiDay ? true : shPrev.length === 240 && szPrev.length === 240;
+    const fullDayComplete = shToday.length === 240 && szToday.length === 240 && baselineComplete;
 
     const report = {
       dbPath,
       tradeDate: summary.tradeDate,
       prevTradeDate: summary.prevTradeDate,
+      baselineMode,
+      effectiveBaselineMode: baselineMeta.effectiveMode,
+      baselineSampleDays: baselineMeta.sampleDays,
+      baselineFallbackToPrevDay: baselineMeta.fallbackToPrevDay,
       recordedDatesCount: memDb.getRecordedBarDates().length,
       totalStepsExecuted: summary.totalStepsExecuted,
       todayBars: { sh: shToday.length, sz: szToday.length },

@@ -1,7 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import { HUD_MINIMAL_WATCHLIST_LIMIT, MARKET_TOTAL_SYMBOL } from '../../../shared/constants';
-import { getAlertDirectionMeta } from '../../../shared/alertDirection';
-import { evaluateVolumePriceQuadrant } from '../../../core/volumePriceQuadrant';
+import {
+  getThresholdCategoryLabel,
+  isThresholdAlertEventType,
+  resolveThresholdAlertTone,
+} from '../../../core/thresholdAlertEngine';
+import {
+  HUD_MINIMAL_WATCHLIST_LIMIT,
+  MARKET_TOTAL_SYMBOL,
+  PLUGIN_GLOBAL_MAX_BADGES_PER_SYMBOL,
+} from '../../../shared/constants';
+import type {
+  LivePluginBadgesPayload,
+  PluginSemanticTone,
+  SanitizedPluginBadge,
+} from '../../../shared/pluginTypes';
 import type {
   AlertDirection,
   AlertDispatchPayload,
@@ -13,47 +25,27 @@ import type {
   SymbolEnergySnapshot,
 } from '../../../shared/types';
 import { playAlertSound } from '../audio/alertSound';
+import { ZoomToast } from '../components/ZoomToast';
 import {
+  extractAlertBaselineTag,
+  formatBaselineCopy,
   formatClockTime,
   formatPhaseLabel,
   formatPrice,
+  formatProviderLabel,
   formatSignedPct,
   formatSignedTurnover,
   formatSlopeTrend,
   formatTurnover,
   formatVolumeState,
-  formatVolumePriceQuadrant,
-  formatDirectVolumePriceQuadrant,
   getSignedToneClass,
   resolveSymbolChangePct,
   resolveSymbolPrice,
+  resolveSymbolStatusBadge,
   resolveSymbolTurnover,
 } from '../utils/format';
 
 const PULSE_DURATION_MS = 6000;
-
-function resolveQuadrantBadge(item: SymbolEnergySnapshot | null | undefined) {
-  if (!item) return null;
-  return formatDirectVolumePriceQuadrant(item.metrics?.volumeState, item.quote?.changePct, item.degraded) ?? formatVolumePriceQuadrant(evaluateVolumePriceQuadrant({
-    volumeState: item.metrics?.volumeState,
-    price: item.quote?.price,
-    changePct: item.quote?.changePct,
-    prevClose: item.quote?.prevClose,
-    degraded: item.degraded,
-  }));
-}
-
-/**
- * HUD 告警横幅正文：放量/缩量展示斜率与区间倍数，回踩到位展示形态描述。
- * 三种方向共用同一行渲染，避免新方向被误标成「急缩」。
- */
-export function formatHudAlertText(alert: AlertDispatchPayload): string {
-  const meta = getAlertDirectionMeta(alert.direction);
-  if (alert.direction === 'PULLBACK') {
-    return `${alert.name} · ${meta.shortLabel}`;
-  }
-  return `${alert.name} · ${meta.shortLabel} (${formatSignedPct(alert.slope, 2)}/分 · ${alert.windowMultiple.toFixed(2)}x)`;
-}
 
 /** 极简模式仅按当前自选股顺序取前 N 条（默认 3 条），不补占位假数据 */
 export function selectMinimalWatchlist(
@@ -63,11 +55,100 @@ export function selectMinimalWatchlist(
   return items.slice(0, Math.max(0, limit));
 }
 
+export interface HudAlertPresentation {
+  pulseClass: string;
+  bannerClass: string;
+  summaryText: string;
+}
+
+/** 按多态告警事件类型解析 HUD 呼吸高亮样式与标准/极简横幅文案（兼容阈值提醒可空斜率字段） */
+export function resolveHudAlertPresentation(
+  activeAlert: AlertDispatchPayload | null
+): HudAlertPresentation {
+  if (!activeAlert) {
+    return { pulseClass: '', bannerClass: '', summaryText: '' };
+  }
+
+  const prefix = activeAlert.isReplay
+    ? '[回放] '
+    : activeAlert.isSimulated
+      ? '[模拟测试] '
+      : '';
+
+  if (activeAlert.eventType === 'PLUGIN_SIGNAL') {
+    const tone = activeAlert.pluginMeta?.tone ?? 'neutral';
+    const tag = activeAlert.pluginMeta?.tag?.trim() || '插件信号';
+    const pluginName = activeAlert.pluginMeta?.pluginName?.trim() || '插件扩展';
+    return {
+      pulseClass:
+        tone === 'up'
+          ? 'pulse-threshold-up'
+          : tone === 'down'
+            ? 'pulse-threshold-down'
+            : 'pulse-plugin-neutral',
+      bannerClass:
+        tone === 'up' ? 'threshold-up' : tone === 'down' ? 'threshold-down' : 'plugin-neutral',
+      summaryText: `${prefix}[${pluginName}] ${tag} · ${activeAlert.message}`,
+    };
+  }
+
+  if (isThresholdAlertEventType(activeAlert.eventType)) {
+    const tone =
+      activeAlert.thresholdMeta?.tone ?? resolveThresholdAlertTone(activeAlert.eventType);
+    const categoryLabel = getThresholdCategoryLabel(activeAlert.eventType);
+    return {
+      pulseClass: tone === 'down' ? 'pulse-threshold-down' : 'pulse-threshold-up',
+      bannerClass: tone === 'down' ? 'threshold-down' : 'threshold-up',
+      summaryText: `${prefix}${categoryLabel} · ${activeAlert.message}`,
+    };
+  }
+
+  const isSurge = activeAlert.direction === 'SURGE';
+  const baselineTag = extractAlertBaselineTag(activeAlert.message);
+  const hasMetrics =
+    typeof activeAlert.slope === 'number' &&
+    Number.isFinite(activeAlert.slope) &&
+    typeof activeAlert.windowMultiple === 'number' &&
+    Number.isFinite(activeAlert.windowMultiple);
+  const metricsSuffix = hasMetrics
+    ? ` (${formatSignedPct(activeAlert.slope, 2)}/分 · ${activeAlert.windowMultiple!.toFixed(2)}x)`
+    : '';
+  return {
+    pulseClass: isSurge ? 'pulse-surge' : 'pulse-shrink',
+    bannerClass: isSurge ? 'surge' : 'shrink',
+    summaryText: `${prefix}${activeAlert.name} · ${isSurge ? '急放' : '急缩'}${baselineTag ? ` · ${baselineTag}` : ''}${metricsSuffix}`,
+  };
+}
+
+function mapPluginToneToBadgeClass(tone: PluginSemanticTone): string {
+  switch (tone) {
+    case 'up':
+      return 'badge-up';
+    case 'down':
+      return 'badge-down';
+    case 'warn':
+      return 'badge-warn';
+    case 'accent':
+      return 'badge-unread';
+    default:
+      return 'badge-flat';
+  }
+}
+
+export function selectHudPluginBadges(
+  pluginBadges: LivePluginBadgesPayload | null | undefined,
+  symbol: string
+): SanitizedPluginBadge[] {
+  const list = pluginBadges?.bySymbol?.[symbol] ?? [];
+  return list.slice(0, PLUGIN_GLOBAL_MAX_BADGES_PER_SYMBOL);
+}
+
 export interface HudContentProps {
   market: MarketDashboardState | null;
   shell: DesktopShellState | null;
   monitorConfig: MonitorConfig | null;
   activeAlert: AlertDispatchPayload | null;
+  pluginBadges?: LivePluginBadgesPayload | null;
   watchlistExpanded: boolean;
   trayBannerDismissed?: boolean;
   onDismissTrayBanner?: () => void;
@@ -89,6 +170,7 @@ export function HudContent({
   shell,
   monitorConfig,
   activeAlert,
+  pluginBadges = null,
   watchlistExpanded,
   trayBannerDismissed = false,
   onDismissTrayBanner,
@@ -117,6 +199,8 @@ export function HudContent({
   const replay = status?.replay?.active ? status.replay : null;
   const isDegraded = Boolean(status?.degraded || status?.stale || total?.degraded);
   const volBadge = formatVolumeState(total?.metrics?.volumeState);
+  const baselineCopy = formatBaselineCopy(total?.baselineMeta);
+  const alertPresentation = resolveHudAlertPresentation(activeAlert);
   const isPostCloseReview =
     !replay &&
     status?.mode === 'REPLAY' &&
@@ -130,13 +214,7 @@ export function HudContent({
   );
   const opacityPct = Math.round((shell?.settings.hudOpacity ?? 0.9) * 100);
 
-  const pulseClass = activeAlert
-    ? activeAlert.direction === 'SURGE'
-      ? 'pulse-surge'
-      : activeAlert.direction === 'SHRINK'
-        ? 'pulse-shrink'
-        : ''
-    : '';
+  const pulseClass = alertPresentation.pulseClass;
 
   const statusDotClass = isDegraded
     ? 'warn'
@@ -213,8 +291,8 @@ export function HudContent({
           {/* 极简核心：沪深总成交 */}
           <div
             className="hud-hero hud-hero-minimal no-drag"
-            onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'intraday' })}
-            title="点击展开实时能量看板（分时线）"
+            onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'chart' })}
+            title="点击展开两市分时能量对比图"
           >
             <div className="hud-hero-top">
               <span className="hud-hero-label">沪深总成交</span>
@@ -224,9 +302,31 @@ export function HudContent({
                     {status?.stale ? '陈旧' : '降级'}
                   </span>
                 )}
+                {baselineCopy.badgeLabel && (
+                  <span
+                    className={`badge badge-compact ${baselineCopy.isFallback ? 'badge-warn' : 'badge-flat'}`}
+                    title={
+                      baselineCopy.isMultiDay && total?.baselineMeta?.sampleDates.length
+                        ? `均值样本日：${total.baselineMeta.sampleDates.join(' / ')}`
+                        : '本地完整历史日不足 2 日，自动回退上一交易日基线'
+                    }
+                  >
+                    {baselineCopy.badgeLabel}
+                  </span>
+                )}
                 <span className={`badge badge-compact badge-${volBadge.tone}`}>
                   {volBadge.label}
                 </span>
+                {selectHudPluginBadges(pluginBadges, MARKET_TOTAL_SYMBOL).map((pb, idx) => (
+                  <span
+                    key={`mt-min-${pb.pluginId}-${idx}`}
+                    className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
+                    style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                    title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                  >
+                    {pb.text}
+                  </span>
+                ))}
               </div>
             </div>
 
@@ -264,15 +364,14 @@ export function HudContent({
                 const price = resolveSymbolPrice(item);
                 const pct = resolveSymbolChangePct(item);
                 const turnover = resolveSymbolTurnover(item);
-                const badge = formatVolumeState(item.metrics?.volumeState, pct);
-                const quadrant = resolveQuadrantBadge(item);
+                const badge = formatVolumeState(item.metrics?.volumeState);
                 const toneClass = getSignedToneClass(pct);
                 return (
                   <div
                     key={item.symbol}
                     className="hud-quote-row hud-quote-row-minimal"
-                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'intraday' })}
-                    title={`点击查看 ${item.name} (${item.symbol}) 实时分时图`}
+                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
+                    title={`点击查看 ${item.name} (${item.symbol}) 分时能量图`}
                   >
                     <div className="hud-quote-name">
                       <span className="quote-title">{item.name}</span>
@@ -283,9 +382,9 @@ export function HudContent({
                       {turnover !== null ? formatTurnover(turnover) : '降级'}
                     </span>
                     <span
-                      className={`badge badge-compact ${quadrant ? `quadrant-badge quadrant-${quadrant.label === '放量上涨' ? 'strong-up' : quadrant.label === '缩量下跌' ? 'strong-down' : quadrant.tone}` : `badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}`}
+                      className={`badge badge-compact badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}
                     >
-                      {item.degraded && turnover === null ? '降级' : quadrant?.label ?? badge.label}
+                      {item.degraded && turnover === null ? '降级' : badge.label}
                     </span>
                   </div>
                 );
@@ -296,13 +395,12 @@ export function HudContent({
           {/* 告警横幅：底部悬浮叠加展示，避免挤出第 3 条个股 */}
           {activeAlert && (
             <div
-              className={`hud-alert-banner hud-alert-banner-minimal no-drag ${getAlertDirectionMeta(activeAlert.direction).tone}`}
+              className={`hud-alert-banner hud-alert-banner-minimal no-drag ${alertPresentation.bannerClass}`}
               onClick={() => onOpenDetail({ symbol: activeAlert.symbol, tab: 'alerts' })}
               title="点击查看异动事件流"
             >
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {activeAlert.isReplay ? '[回放] ' : activeAlert.isSimulated ? '[模拟测试] ' : ''}
-                {formatHudAlertText(activeAlert)}
+                {alertPresentation.summaryText}
               </span>
               {activeAlert.muted && <span className="badge badge-compact badge-warn">静音</span>}
             </div>
@@ -319,7 +417,7 @@ export function HudContent({
         <header className="hud-header drag-region">
           <div className="hud-brand">
             <span className={`status-dot ${statusDotClass}`} />
-            <span>主能量看板</span>
+            <span>A 股能量看板</span>
             {replay ? (
               <span className="badge badge-warn">
                 回放 {replay.tradeDate} {replay.currentTimeLabel}
@@ -361,7 +459,7 @@ export function HudContent({
               type="button"
               className="icon-btn"
               title="展开详情浮层"
-              onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'intraday' })}
+              onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'chart' })}
             >
               详
             </button>
@@ -439,16 +537,38 @@ export function HudContent({
         {/* 核心 Hero 区：沪深两市总成交额 + 同比 + 预测全天 + 趋势斜率脉冲 */}
         <div
           className="hud-hero no-drag"
-          onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'intraday' })}
-          title="点击展开实时能量看板（分时线）"
+          onClick={() => onOpenDetail({ symbol: MARKET_TOTAL_SYMBOL, tab: 'chart' })}
+          title="点击展开两市分时能量对比图"
         >
           <div className="hud-hero-top">
             <span className="hud-hero-label">沪深两市总成交额（沪+深，不含北证）</span>
-            <div style={{ display: 'flex', gap: '4px' }}>
+            <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
               {isDegraded && (
                 <span className="badge badge-warn">{status?.stale ? '陈旧' : '降级'}</span>
               )}
+              {baselineCopy.badgeLabel && (
+                <span
+                  className={`badge badge-compact ${baselineCopy.isFallback ? 'badge-warn' : 'badge-flat'}`}
+                  title={
+                    baselineCopy.isMultiDay && total?.baselineMeta?.sampleDates.length
+                      ? `均值样本日：${total.baselineMeta.sampleDates.join(' / ')}`
+                      : '本地完整历史日不足 2 日，自动回退上一交易日基线'
+                  }
+                >
+                  {baselineCopy.badgeLabel}
+                </span>
+              )}
               <span className={`badge badge-${volBadge.tone}`}>{volBadge.label}</span>
+              {selectHudPluginBadges(pluginBadges, MARKET_TOTAL_SYMBOL).map((pb, idx) => (
+                <span
+                  key={`mt-std-${pb.pluginId}-${idx}`}
+                  className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
+                  style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                  title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                >
+                  {pb.text}
+                </span>
+              ))}
             </div>
           </div>
 
@@ -483,15 +603,16 @@ export function HudContent({
                 const price = resolveSymbolPrice(item);
                 const pct = resolveSymbolChangePct(item);
                 const turnover = resolveSymbolTurnover(item);
-                const badge = formatVolumeState(item.metrics?.volumeState, pct);
-                const quadrant = resolveQuadrantBadge(item);
+                const statusBadge = resolveSymbolStatusBadge(item, {
+                  stale: Boolean(status?.stale),
+                });
                 const toneClass = getSignedToneClass(pct);
                 return (
                   <div
                     key={item.symbol}
                     className="hud-quote-row"
-                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'intraday' })}
-                    title={`点击查看 ${item.name} 实时分时图`}
+                    onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
+                    title={`点击查看 ${item.name}${item.scope ? ` (${item.scope})` : ''} 分时对比图`}
                   >
                     <div className="hud-quote-name">
                       <span className="quote-title">{item.name}</span>
@@ -502,9 +623,22 @@ export function HudContent({
                     <span className="hud-quote-turn">
                       {turnover !== null ? formatTurnover(turnover) : '降级'}
                     </span>
-                    <span className={`badge badge-compact ${quadrant ? `quadrant-badge quadrant-${quadrant.label === '放量上涨' ? 'strong-up' : quadrant.label === '缩量下跌' ? 'strong-down' : quadrant.tone}` : `badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}`}>
-                      {item.degraded && turnover === null ? '降级' : quadrant?.label ?? badge.label}
+                    <span
+                      className={`badge badge-compact ${statusBadge.badgeClass}`}
+                      title={statusBadge.title}
+                    >
+                      {statusBadge.label}
                     </span>
+                    {selectHudPluginBadges(pluginBadges, item.symbol).map((pb, idx) => (
+                      <span
+                        key={`idx-${pb.pluginId}-${idx}`}
+                        className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
+                        style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                        title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                      >
+                        {pb.text}
+                      </span>
+                    ))}
                   </div>
                 );
               })}
@@ -546,15 +680,16 @@ export function HudContent({
                   const price = resolveSymbolPrice(item);
                   const pct = resolveSymbolChangePct(item);
                   const turnover = resolveSymbolTurnover(item);
-                  const badge = formatVolumeState(item.metrics?.volumeState, pct);
-                const quadrant = resolveQuadrantBadge(item);
+                  const statusBadge = resolveSymbolStatusBadge(item, {
+                    stale: Boolean(status?.stale),
+                  });
                   const toneClass = getSignedToneClass(pct);
                   return (
                     <div
                       key={item.symbol}
                       className="hud-quote-row"
-                      onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'intraday' })}
-                      title={`点击查看 ${item.name} (${item.symbol}) 实时分时图`}
+                      onClick={() => onOpenDetail({ symbol: item.symbol, tab: 'chart' })}
+                      title={`点击查看 ${item.name} (${item.symbol}) 分时能量图`}
                     >
                       <div className="hud-quote-name">
                         <span className="quote-title">{item.name}</span>
@@ -566,10 +701,21 @@ export function HudContent({
                         {turnover !== null ? formatTurnover(turnover) : '降级'}
                       </span>
                       <span
-                        className={`badge badge-compact ${quadrant ? `quadrant-badge quadrant-${quadrant.label === '放量上涨' ? 'strong-up' : quadrant.label === '缩量下跌' ? 'strong-down' : quadrant.tone}` : `badge-${item.degraded && turnover === null ? 'warn' : badge.tone}`}`}
+                        className={`badge badge-compact ${statusBadge.badgeClass}`}
+                        title={statusBadge.title}
                       >
-                        {item.degraded && turnover === null ? '降级' : quadrant?.label ?? badge.label}
+                        {statusBadge.label}
                       </span>
+                      {selectHudPluginBadges(pluginBadges, item.symbol).map((pb, idx) => (
+                        <span
+                          key={`${pb.pluginId}-${idx}`}
+                          className={`badge badge-compact ${mapPluginToneToBadgeClass(pb.tone)}`}
+                          style={pluginBadges?.stale ? { opacity: 0.65 } : undefined}
+                          title={`[${pb.pluginName}] ${pb.tooltip ?? pb.text}${pluginBadges?.stale ? '（插件数据陈旧）' : ''}`}
+                        >
+                          {pb.text}
+                        </span>
+                      ))}
                     </div>
                   );
                 })
@@ -581,13 +727,12 @@ export function HudContent({
         {/* 呼吸告警即时横幅 */}
         {activeAlert && (
           <div
-            className={`hud-alert-banner no-drag ${getAlertDirectionMeta(activeAlert.direction).tone}`}
+            className={`hud-alert-banner no-drag ${alertPresentation.bannerClass}`}
             onClick={() => onOpenDetail({ symbol: activeAlert.symbol, tab: 'alerts' })}
             title="点击查看异动事件流"
           >
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {activeAlert.isReplay ? '[回放] ' : activeAlert.isSimulated ? '[模拟测试] ' : ''}
-              {formatHudAlertText(activeAlert)}
+              {alertPresentation.summaryText}
             </span>
             {activeAlert.muted && <span className="badge badge-warn">静音</span>}
           </div>
@@ -604,7 +749,11 @@ export function HudContent({
                 </>
               ) : (
                 <>
-                  源：{status?.activeSnapshotProvider ?? status?.activeIntradayProvider ?? '—'}
+                  源：
+                  {formatProviderLabel(
+                    status?.activeSnapshotProvider ?? status?.activeIntradayProvider,
+                    status?.customProviderDisplayName
+                  )}
                   {status?.lastLatencyMs !== null && status?.lastLatencyMs !== undefined
                     ? ` (${Math.round(status.lastLatencyMs)}ms)`
                     : ''}
@@ -680,6 +829,7 @@ export function HudView() {
   const [shell, setShell] = useState<DesktopShellState | null>(null);
   const [monitorConfig, setMonitorConfig] = useState<MonitorConfig | null>(null);
   const [activeAlert, setActiveAlert] = useState<AlertDispatchPayload | null>(null);
+  const [pluginBadges, setPluginBadges] = useState<LivePluginBadgesPayload | null>(null);
   const [watchlistExpanded, setWatchlistExpanded] = useState<boolean>(true);
   const [trayBannerDismissed, setTrayBannerDismissed] = useState<boolean>(false);
   const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -699,9 +849,18 @@ export function HudView() {
         if (initial) setMarket(initial);
       })
       .catch(() => {});
+    void window.api
+      .getLivePluginBadges?.()
+      .then((initial) => {
+        if (initial) setPluginBadges(initial);
+      })
+      .catch(() => {});
 
     const unsubMarket = window.api.onMarketStateUpdated((next) => {
       setMarket(next);
+    });
+    const unsubPluginBadges = window.api.onPluginBadgesUpdated?.((next) => {
+      setPluginBadges(next);
     });
     const unsubShell = window.api.onShellStateUpdated((next) => {
       setShell(next);
@@ -720,11 +879,12 @@ export function HudView() {
       }, PULSE_DURATION_MS);
 
       // 仅由常驻 HUD 窗口统一发声，避免与详情浮层重复叠音；静音时不发声
-      void playAlertSound(payload.direction, payload.muted);
+      void playAlertSound(payload, payload.muted);
     });
 
     return () => {
       unsubMarket();
+      unsubPluginBadges?.();
       unsubShell();
       unsubMonitor();
       unsubAlert();
@@ -735,30 +895,34 @@ export function HudView() {
   }, []);
 
   return (
-    <HudContent
-      market={market}
-      shell={shell}
-      monitorConfig={monitorConfig}
-      activeAlert={activeAlert}
-      watchlistExpanded={watchlistExpanded}
-      trayBannerDismissed={trayBannerDismissed}
-      onDismissTrayBanner={() => setTrayBannerDismissed(true)}
-      onRetryTray={() => {
-        setTrayBannerDismissed(false);
-        void window.api.retryTray().then(setShell).catch(() => {});
-      }}
-      onQuitApp={() => void window.api.quitApp()}
-      onToggleWatchlistExpanded={() => setWatchlistExpanded((v) => !v)}
-      onSetHudMode={(mode) => void window.api.setHudMode(mode)}
-      onSetAlwaysOnTop={(alwaysOnTop) => void window.api.setAlwaysOnTop(alwaysOnTop)}
-      onSetMuted={(muted) => void window.api.setMuted(muted)}
-      onOpenDetail={(options) => void window.api.openDetail(options)}
-      onHideHud={() => void window.api.hideHud()}
-      onSetHudOpacity={(opacity) => void window.api.setHudOpacity(opacity)}
-      onRefreshMarketNow={() => void window.api.refreshMarketNow()}
-      onSimulate={(direction) =>
-        void window.api.simulateAlert(direction, MARKET_TOTAL_SYMBOL).catch(() => {})
-      }
-    />
+    <>
+      <HudContent
+        market={market}
+        shell={shell}
+        monitorConfig={monitorConfig}
+        activeAlert={activeAlert}
+        pluginBadges={pluginBadges}
+        watchlistExpanded={watchlistExpanded}
+        trayBannerDismissed={trayBannerDismissed}
+        onDismissTrayBanner={() => setTrayBannerDismissed(true)}
+        onRetryTray={() => {
+          setTrayBannerDismissed(false);
+          void window.api.retryTray().then(setShell).catch(() => {});
+        }}
+        onQuitApp={() => void window.api.quitApp()}
+        onToggleWatchlistExpanded={() => setWatchlistExpanded((v) => !v)}
+        onSetHudMode={(mode) => void window.api.setHudMode(mode)}
+        onSetAlwaysOnTop={(alwaysOnTop) => void window.api.setAlwaysOnTop(alwaysOnTop)}
+        onSetMuted={(muted) => void window.api.setMuted(muted)}
+        onOpenDetail={(options) => void window.api.openDetail(options)}
+        onHideHud={() => void window.api.hideHud()}
+        onSetHudOpacity={(opacity) => void window.api.setHudOpacity(opacity)}
+        onRefreshMarketNow={() => void window.api.refreshMarketNow()}
+        onSimulate={(direction) =>
+          void window.api.simulateAlert(direction, MARKET_TOTAL_SYMBOL).catch(() => {})
+        }
+      />
+      <ZoomToast />
+    </>
   );
 }

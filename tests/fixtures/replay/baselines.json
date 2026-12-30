@@ -1,0 +1,769 @@
+{
+  "schemaVersion": 1,
+  "baselines": {
+    "2026-11-27": {
+      "tradeDate": "2026-11-27",
+      "prevTradeDate": "2026-11-26",
+      "symbols": [
+        "000001.SH",
+        "399106.SZ"
+      ],
+      "totalStepsExecuted": 241,
+      "marketTotalExactMatchAllSteps": true,
+      "lunchBridgeSlopeAvailable": true,
+      "coldStartAlertCount": 0,
+      "degradedStepsCount": 0,
+      "auctionStep": {
+        "cumTurnover": 10284787423.21,
+        "shTurnover": 4730879782.7,
+        "szTurnover": 5553907640.51,
+        "auctionTurnover": 10284787423.21,
+        "prevAuctionTurnover": 11710637803.82,
+        "degraded": false,
+        "degradedReason": null
+      },
+      "checkpoints": [
+        {
+          "minuteIndex": 5,
+          "label": "09:35",
+          "timeLabel": "09:35",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 143123520151.97,
+          "shTurnover": 62591510592.6,
+          "szTurnover": 80532009559.37,
+          "cumDiff": -12225205846.44,
+          "cumRatio": -0.078695,
+          "cumRatioPct": -7.8695,
+          "predictedFullDayTurnover": 1259828109076.93,
+          "volumeState": "SHRINKING",
+          "slope": 1.912659,
+          "windowMultiple": 0.98041,
+          "windowDeviationPct": -1.959
+        },
+        {
+          "minuteIndex": 119,
+          "label": "11:29",
+          "timeLabel": "11:29",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 920519710706.39,
+          "shTurnover": 422120079837.7,
+          "szTurnover": 498399630868.69,
+          "cumDiff": 124222993650.11,
+          "cumRatio": 0.156001,
+          "cumRatioPct": 15.6001,
+          "predictedFullDayTurnover": 1509424343647.28,
+          "volumeState": "EXPANDING",
+          "slope": -4.093779,
+          "windowMultiple": 1.528299,
+          "windowDeviationPct": 52.8299
+        },
+        {
+          "minuteIndex": 122,
+          "label": "13:02",
+          "timeLabel": "13:02",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 996504371184.24,
+          "shTurnover": 458196625721.2,
+          "szTurnover": 538307745463.04,
+          "cumDiff": 180779750507.92,
+          "cumRatio": 0.221619,
+          "cumRatioPct": 22.1619,
+          "predictedFullDayTurnover": 1591284568709.29,
+          "volumeState": "EXPANDING",
+          "slope": 51.098834,
+          "windowMultiple": 3.436413,
+          "windowDeviationPct": 243.6413
+        },
+        {
+          "minuteIndex": 210,
+          "label": "14:30",
+          "timeLabel": "14:30",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 1787654275690.38,
+          "shTurnover": 833536769788.9,
+          "szTurnover": 954117505901.48,
+          "cumDiff": 623527172263.73,
+          "cumRatio": 0.535618,
+          "cumRatioPct": 53.5618,
+          "predictedFullDayTurnover": 2013173809329.5,
+          "volumeState": "EXPANDING",
+          "slope": 8.799696,
+          "windowMultiple": 1.379843,
+          "windowDeviationPct": 37.9843
+        },
+        {
+          "minuteIndex": 239,
+          "label": "14:59",
+          "timeLabel": "15:00",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 1999794449979.21,
+          "shTurnover": 929777242144.2,
+          "szTurnover": 1070017207835.01,
+          "cumDiff": 682417278832.21,
+          "cumRatio": 0.518012,
+          "cumRatioPct": 51.8012,
+          "predictedFullDayTurnover": 1999794449979.21,
+          "volumeState": "EXPANDING",
+          "slope": -3.183492,
+          "windowMultiple": 1.190351,
+          "windowDeviationPct": 19.0351
+        }
+      ],
+      "alerts": [
+        {
+          "symbol": "000001.SH",
+          "direction": "SHRINK",
+          "minuteIndex": 49,
+          "slope": -3.900844,
+          "windowMultiple": 0.615049,
+          "cumRatio": -0.04808
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SHRINK",
+          "minuteIndex": 50,
+          "slope": -3.094572,
+          "windowMultiple": 0.568948,
+          "cumRatio": -0.031105
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 62,
+          "slope": 12.074786,
+          "windowMultiple": 1.601821,
+          "cumRatio": -0.017304
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 62,
+          "slope": 12.62558,
+          "windowMultiple": 1.641591,
+          "cumRatio": -0.040095
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 70,
+          "slope": 4.048534,
+          "windowMultiple": 1.67242,
+          "cumRatio": 0.020315
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 70,
+          "slope": 3.300207,
+          "windowMultiple": 1.693274,
+          "cumRatio": 0.000657
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 82,
+          "slope": 3.805132,
+          "windowMultiple": 1.50443,
+          "cumRatio": 0.039917
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 83,
+          "slope": 7.746896,
+          "windowMultiple": 1.519825,
+          "cumRatio": 0.056718
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 97,
+          "slope": 6.951192,
+          "windowMultiple": 1.691641,
+          "cumRatio": 0.072419
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 97,
+          "slope": 7.494369,
+          "windowMultiple": 1.688584,
+          "cumRatio": 0.059089
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 102,
+          "slope": 6.541591,
+          "windowMultiple": 2.218554,
+          "cumRatio": 0.092728
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 102,
+          "slope": 7.481548,
+          "windowMultiple": 2.229137,
+          "cumRatio": 0.080325
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 107,
+          "slope": 16.054593,
+          "windowMultiple": 2.961949,
+          "cumRatio": 0.120525
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 107,
+          "slope": 10.196229,
+          "windowMultiple": 2.749831,
+          "cumRatio": 0.106711
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 120,
+          "slope": 20.807935,
+          "windowMultiple": 2.610971,
+          "cumRatio": 0.188965
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 120,
+          "slope": 23.508174,
+          "windowMultiple": 2.768969,
+          "cumRatio": 0.17971
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 125,
+          "slope": 42.405246,
+          "windowMultiple": 4.694064,
+          "cumRatio": 0.268591
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 125,
+          "slope": 43.419897,
+          "windowMultiple": 4.947928,
+          "cumRatio": 0.263698
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 145,
+          "slope": 15.366633,
+          "windowMultiple": 2.716209,
+          "cumRatio": 0.435359
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 145,
+          "slope": 16.549805,
+          "windowMultiple": 2.823073,
+          "cumRatio": 0.43887
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 150,
+          "slope": 21.549708,
+          "windowMultiple": 4.006367,
+          "cumRatio": 0.481364
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 150,
+          "slope": 22.879884,
+          "windowMultiple": 4.257963,
+          "cumRatio": 0.487295
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 155,
+          "slope": 3.538656,
+          "windowMultiple": 3.667973,
+          "cumRatio": 0.518463
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 155,
+          "slope": 6.127608,
+          "windowMultiple": 3.819015,
+          "cumRatio": 0.526701
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 166,
+          "slope": 8.028995,
+          "windowMultiple": 2.394411,
+          "cumRatio": 0.55939
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 166,
+          "slope": 8.54163,
+          "windowMultiple": 2.399713,
+          "cumRatio": 0.568214
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 216,
+          "slope": 6.643298,
+          "windowMultiple": 1.509303,
+          "cumRatio": 0.53337
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 216,
+          "slope": 7.275818,
+          "windowMultiple": 1.569246,
+          "cumRatio": 0.541173
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 230,
+          "slope": 4.345535,
+          "windowMultiple": 1.519653,
+          "cumRatio": 0.530468
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 231,
+          "slope": 4.965309,
+          "windowMultiple": 1.528833,
+          "cumRatio": 0.534475
+        }
+      ]
+    },
+    "2026-12-07": {
+      "tradeDate": "2026-12-07",
+      "prevTradeDate": "2026-12-04",
+      "symbols": [
+        "000001.SH",
+        "399106.SZ"
+      ],
+      "totalStepsExecuted": 241,
+      "marketTotalExactMatchAllSteps": true,
+      "lunchBridgeSlopeAvailable": true,
+      "coldStartAlertCount": 0,
+      "degradedStepsCount": 0,
+      "auctionStep": {
+        "cumTurnover": 17186410140.55,
+        "shTurnover": 8142263652.9,
+        "szTurnover": 9044146487.65,
+        "auctionTurnover": 17186410140.55,
+        "prevAuctionTurnover": 18323291386.58,
+        "degraded": false,
+        "degradedReason": null
+      },
+      "checkpoints": [
+        {
+          "minuteIndex": 5,
+          "label": "09:35",
+          "timeLabel": "09:35",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 202053214415.88,
+          "shTurnover": 90203368161.5,
+          "szTurnover": 111849846254.38,
+          "cumDiff": -12716507347.33,
+          "cumRatio": -0.05921,
+          "cumRatioPct": -5.921,
+          "predictedFullDayTurnover": 1960282705785.79,
+          "volumeState": "SHRINKING",
+          "slope": -2.107874,
+          "windowMultiple": 0.934597,
+          "windowDeviationPct": -6.5403
+        },
+        {
+          "minuteIndex": 119,
+          "label": "11:29",
+          "timeLabel": "11:29",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 962780929339.62,
+          "shTurnover": 446518856362.8,
+          "szTurnover": 516262072976.82,
+          "cumDiff": -334832234982.28,
+          "cumRatio": -0.258037,
+          "cumRatioPct": -25.8037,
+          "predictedFullDayTurnover": 1530697028137.9,
+          "volumeState": "SHRINKING",
+          "slope": 5.871813,
+          "windowMultiple": 0.508638,
+          "windowDeviationPct": -49.1362
+        },
+        {
+          "minuteIndex": 122,
+          "label": "13:02",
+          "timeLabel": "13:02",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 990424721612.12,
+          "shTurnover": 459061515745.5,
+          "szTurnover": 531363205866.62,
+          "cumDiff": -346451891225.45,
+          "cumRatio": -0.25915,
+          "cumRatioPct": -25.915,
+          "predictedFullDayTurnover": 1526271416158.36,
+          "volumeState": "SHRINKING",
+          "slope": 6.552497,
+          "windowMultiple": 0.687849,
+          "windowDeviationPct": -31.2151
+        },
+        {
+          "minuteIndex": 210,
+          "label": "14:30",
+          "timeLabel": "14:30",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 1406312994442.99,
+          "shTurnover": 653405186944.4,
+          "szTurnover": 752907807498.59,
+          "cumDiff": -398565405309.94,
+          "cumRatio": -0.220827,
+          "cumRatioPct": -22.0827,
+          "predictedFullDayTurnover": 1582188605823.2,
+          "volumeState": "SHRINKING",
+          "slope": 1.374702,
+          "windowMultiple": 1.037293,
+          "windowDeviationPct": 3.7293
+        },
+        {
+          "minuteIndex": 239,
+          "label": "14:59",
+          "timeLabel": "15:00",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 1574319231875.62,
+          "shTurnover": 733220670090.3,
+          "szTurnover": 841098561785.32,
+          "cumDiff": -448941451113.85,
+          "cumRatio": -0.22189,
+          "cumRatioPct": -22.189,
+          "predictedFullDayTurnover": 1574319231875.62,
+          "volumeState": "SHRINKING",
+          "slope": 2.293074,
+          "windowMultiple": 0.765521,
+          "windowDeviationPct": -23.4479
+        }
+      ],
+      "alerts": [
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SHRINK",
+          "minuteIndex": 65,
+          "slope": -4.325644,
+          "windowMultiple": 0.645955,
+          "cumRatio": -0.123016
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SHRINK",
+          "minuteIndex": 66,
+          "slope": -4.387301,
+          "windowMultiple": 0.595249,
+          "cumRatio": -0.123839
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SHRINK",
+          "minuteIndex": 70,
+          "slope": -4.130979,
+          "windowMultiple": 0.418556,
+          "cumRatio": -0.150959
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SHRINK",
+          "minuteIndex": 71,
+          "slope": -3.035159,
+          "windowMultiple": 0.435662,
+          "cumRatio": -0.150805
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SHRINK",
+          "minuteIndex": 87,
+          "slope": -3.186208,
+          "windowMultiple": 0.491895,
+          "cumRatio": -0.197438
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SHRINK",
+          "minuteIndex": 88,
+          "slope": -5.498541,
+          "windowMultiple": 0.486895,
+          "cumRatio": -0.188857
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SHRINK",
+          "minuteIndex": 97,
+          "slope": -3.544268,
+          "windowMultiple": 0.558822,
+          "cumRatio": -0.198427
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SHRINK",
+          "minuteIndex": 107,
+          "slope": -6.254568,
+          "windowMultiple": 0.465193,
+          "cumRatio": -0.228665
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SHRINK",
+          "minuteIndex": 107,
+          "slope": -6.59789,
+          "windowMultiple": 0.465235,
+          "cumRatio": -0.21194
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SHRINK",
+          "minuteIndex": 144,
+          "slope": -9.109495,
+          "windowMultiple": 0.625435,
+          "cumRatio": -0.243829
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SHRINK",
+          "minuteIndex": 144,
+          "slope": -9.509002,
+          "windowMultiple": 0.646369,
+          "cumRatio": -0.230544
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SHRINK",
+          "minuteIndex": 154,
+          "slope": -6.617674,
+          "windowMultiple": 0.647124,
+          "cumRatio": -0.232258
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SHRINK",
+          "minuteIndex": 155,
+          "slope": -7.58581,
+          "windowMultiple": 0.581793,
+          "cumRatio": -0.24553
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 191,
+          "slope": 18.728195,
+          "windowMultiple": 1.585636,
+          "cumRatio": -0.234515
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 191,
+          "slope": 18.199171,
+          "windowMultiple": 1.554346,
+          "cumRatio": -0.224968
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SHRINK",
+          "minuteIndex": 231,
+          "slope": -3.145367,
+          "windowMultiple": 0.63457,
+          "cumRatio": -0.219632
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SHRINK",
+          "minuteIndex": 232,
+          "slope": -3.002602,
+          "windowMultiple": 0.592932,
+          "cumRatio": -0.213313
+        }
+      ]
+    },
+    "2026-12-22": {
+      "tradeDate": "2026-12-22",
+      "prevTradeDate": "2026-12-21",
+      "symbols": [
+        "000001.SH",
+        "399106.SZ"
+      ],
+      "totalStepsExecuted": 241,
+      "marketTotalExactMatchAllSteps": true,
+      "lunchBridgeSlopeAvailable": true,
+      "coldStartAlertCount": 0,
+      "degradedStepsCount": 23,
+      "auctionStep": {
+        "cumTurnover": 11144815928.58,
+        "shTurnover": 4395471234.9,
+        "szTurnover": 6749344693.68,
+        "auctionTurnover": 11144815928.58,
+        "prevAuctionTurnover": 10685089594.78,
+        "degraded": false,
+        "degradedReason": null
+      },
+      "checkpoints": [
+        {
+          "minuteIndex": 5,
+          "label": "09:35",
+          "timeLabel": "09:35",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 162052886690.32,
+          "shTurnover": 66758958490.3,
+          "szTurnover": 95293928200.02,
+          "cumDiff": 10881442659.15,
+          "cumRatio": 0.071981,
+          "cumRatioPct": 7.1981,
+          "predictedFullDayTurnover": 1412608243639.06,
+          "volumeState": "EXPANDING",
+          "slope": 1.495787,
+          "windowMultiple": 1.09804,
+          "windowDeviationPct": 9.804
+        },
+        {
+          "minuteIndex": 119,
+          "label": "11:29",
+          "timeLabel": "11:29",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 868008312197.7,
+          "shTurnover": 379501243033.1,
+          "szTurnover": 488507069164.6,
+          "cumDiff": -31860990085.98,
+          "cumRatio": -0.035406,
+          "cumRatioPct": -3.5406,
+          "predictedFullDayTurnover": 1314239066492.96,
+          "volumeState": "FLAT",
+          "slope": -1.681252,
+          "windowMultiple": 0.645203,
+          "windowDeviationPct": -35.4797
+        },
+        {
+          "minuteIndex": 122,
+          "label": "13:02",
+          "timeLabel": "13:02",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 896680158323.29,
+          "shTurnover": 392635588603.4,
+          "szTurnover": 504044569719.89,
+          "cumDiff": -30995545084.45,
+          "cumRatio": -0.033412,
+          "cumRatioPct": -3.3412,
+          "predictedFullDayTurnover": 1316610997870.39,
+          "volumeState": "FLAT",
+          "slope": 9.461264,
+          "windowMultiple": 0.940164,
+          "windowDeviationPct": -5.9836
+        },
+        {
+          "minuteIndex": 210,
+          "label": "14:30",
+          "timeLabel": "14:30",
+          "degraded": false,
+          "degradedReason": null,
+          "cumTurnover": 1241242171014.46,
+          "shTurnover": 549132640793.6,
+          "szTurnover": 692109530220.86,
+          "cumDiff": 34583528301.28,
+          "cumRatio": 0.028661,
+          "cumRatioPct": 2.8661,
+          "predictedFullDayTurnover": 1398339305713.38,
+          "volumeState": "FLAT",
+          "slope": 0.686235,
+          "windowMultiple": 1.136767,
+          "windowDeviationPct": 13.6767
+        },
+        {
+          "minuteIndex": 239,
+          "label": "14:59",
+          "timeLabel": "15:00",
+          "degraded": true,
+          "degradedReason": "MISSING_BOTH",
+          "cumTurnover": null,
+          "shTurnover": null,
+          "szTurnover": null,
+          "cumDiff": null,
+          "cumRatio": null,
+          "cumRatioPct": null,
+          "predictedFullDayTurnover": null,
+          "volumeState": null,
+          "slope": null,
+          "windowMultiple": null,
+          "windowDeviationPct": null
+        }
+      ],
+      "alerts": [
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SHRINK",
+          "minuteIndex": 117,
+          "slope": -9.545876,
+          "windowMultiple": 0.58867,
+          "cumRatio": -0.032298
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SHRINK",
+          "minuteIndex": 117,
+          "slope": -8.859361,
+          "windowMultiple": 0.612177,
+          "cumRatio": -0.056485
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 128,
+          "slope": 11.111903,
+          "windowMultiple": 1.523059,
+          "cumRatio": -0.022676
+        },
+        {
+          "symbol": "MARKET_TOTAL",
+          "direction": "SURGE",
+          "minuteIndex": 142,
+          "slope": 8.714484,
+          "windowMultiple": 1.536418,
+          "cumRatio": -0.007387
+        },
+        {
+          "symbol": "000001.SH",
+          "direction": "SURGE",
+          "minuteIndex": 142,
+          "slope": 7.480521,
+          "windowMultiple": 1.524207,
+          "cumRatio": -0.031446
+        }
+      ]
+    }
+  }
+}

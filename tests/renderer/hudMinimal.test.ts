@@ -82,6 +82,7 @@ function makeShellState(
       hudPosition: null,
       hudSize: null,
       hudOpacity: 0.9,
+      uiZoomFactor: 1,
       alwaysOnTop: true,
       muted: false,
       bossKey: 'Alt+Shift+A',
@@ -99,6 +100,7 @@ function makeShellState(
     activeDetailSymbol: 'MARKET_TOTAL',
     activeDetailTab: 'chart',
     detailFocusSeq: 0,
+    cleanupPromptSeq: 0,
     isDev: true,
   };
 }
@@ -406,5 +408,170 @@ describe('HUD minimal mode', () => {
     });
     expect(unverifiedMinHtml).toContain('系统托盘未就绪');
     expect((unverifiedMinHtml.match(/<button\b/g) ?? []).length).toBe(1);
+  });
+
+  it('renders volume-price quadrant badges in standard HUD, keeps MARKET_TOTAL and minimal HUD unchanged, and handles calendarDegraded/degraded/stale accurately', () => {
+    const expandingDownStock = makeStock('300750.SZ', '宁德时代', 212.5, -1.25);
+    const shrinkingUpStock: SymbolEnergySnapshot = {
+      ...makeStock('600519.SH', '贵州茅台', 1580, 1.4),
+      metrics: {
+        ...makeStock('600519.SH', '贵州茅台', 1580, 1.4).metrics!,
+        volumeState: 'SHRINKING',
+      },
+    };
+    const flatPriceStock = makeStock('000001.SZ', '平安银行', 11.42, 0.1);
+    const degradedWithTurnoverStock: SymbolEnergySnapshot = {
+      ...makeStock('601318.SH', '中国平安', 48.2, 2.1),
+      degraded: true,
+      degradedReason: 'MISSING_MINUTES',
+    };
+
+    const market = makeMarketState({
+      indices: [makeIndex('000001.SH', '上证指数')],
+      watchlist: [
+        expandingDownStock,
+        shrinkingUpStock,
+        flatPriceStock,
+        degradedWithTurnoverStock,
+      ],
+    });
+    // 模拟未配置同花顺 API Key 导致的纯日历推断降级：不应阻断标准 HUD 四象限展示
+    market.status.calendarSource = 'inferred_degraded';
+    market.status.calendarDegraded = true;
+    market.status.degraded = true;
+    market.status.degradedReasons = ['CALENDAR_INFERRED_DEGRADED'];
+    market.marketTotal.degraded = false;
+
+    const stdHtml = renderHud({
+      shell: makeShellState('standard'),
+      market,
+    });
+
+    // 1. 放量下跌显示绿色实底「放量下跌」，缩量上涨显示红色描边「缩量上涨」，指数行显示「放量上涨」
+    expect(stdHtml).toContain('badge-vp-expanding-down">放量下跌</span>');
+    expect(stdHtml).toContain('badge-vp-shrinking-up">缩量上涨</span>');
+    expect(stdHtml).toContain('badge-vp-expanding-up">放量上涨</span>');
+    // 2. 平盘涨跌幅（+0.1%）回退两字「放量」；标的降级（即使有成交额）显式显示「降级」
+    expect(stdHtml).toContain('badge-compact badge-up">放量</span>');
+    expect(stdHtml).toContain('badge-compact badge-warn" title="MISSING_MINUTES">降级</span>');
+
+    // 3. 沪深两市总成交额 Hero 区域绝不出现四象限徽章，保留两字「放量」
+    const heroSlice = stdHtml.slice(
+      stdHtml.indexOf('hud-hero'),
+      stdHtml.indexOf('hud-list-section')
+    );
+    expect(heroSlice).toContain('>放量</span>');
+    expect(heroSlice).not.toContain('放量上涨');
+    expect(heroSlice).not.toContain('放量下跌');
+    expect(heroSlice).not.toContain('缩量上涨');
+    expect(heroSlice).not.toContain('缩量下跌');
+
+    // 4. 全局行情陈旧时，标准模式指数与自选股行全部显示「陈旧」，不显示四象限
+    const staleHtml = renderHud({
+      shell: makeShellState('standard'),
+      market: {
+        ...market,
+        status: { ...market.status, stale: true },
+      },
+    });
+    expect(staleHtml).toContain('badge-compact badge-warn" title="全局行情数据陈旧，暂不判定量价状态">陈旧</span>');
+    expect(staleHtml).not.toContain('放量上涨');
+    expect(staleHtml).not.toContain('放量下跌');
+    expect(staleHtml).not.toContain('缩量上涨');
+    expect(staleHtml).not.toContain('缩量下跌');
+
+    // 5. 极简模式 HUD 保持现状（不渲染四象限徽章）
+    const minimalHtml = renderHud({
+      shell: makeShellState('minimal'),
+      market,
+    });
+    expect(minimalHtml).not.toContain('放量上涨');
+    expect(minimalHtml).not.toContain('放量下跌');
+    expect(minimalHtml).not.toContain('缩量上涨');
+    expect(minimalHtml).not.toContain('缩量下跌');
+  });
+
+  it('displays active multi-day baseline or fallback badge in HUD Hero while keeping default prev_day and minimal button budget unchanged', () => {
+    const defaultStd = renderHud({
+      shell: makeShellState('standard'),
+      market: makeMarketState(),
+    });
+    expect(defaultStd).not.toContain('较近');
+    expect(defaultStd).not.toContain('基线回退');
+
+    const avgMarket = makeMarketState();
+    avgMarket.marketTotal.baselineMeta = {
+      requestedMode: 'avg_5d',
+      effectiveMode: 'avg_5d',
+      targetDays: 5,
+      sampleDays: 4,
+      fallbackToPrevDay: false,
+      sampleDates: ['2026-11-24', '2026-11-23', '2026-11-20', '2026-11-19'],
+    };
+    const avgStd = renderHud({ shell: makeShellState('standard'), market: avgMarket });
+    expect(avgStd).toContain('较近 4 日同期');
+
+    const avgMin = renderHud({ shell: makeShellState('minimal'), market: avgMarket });
+    expect(avgMin).toContain('较近 4 日同期');
+    expect((avgMin.match(/<button\b/g) ?? []).length).toBe(1);
+
+    const fbMarket = makeMarketState();
+    fbMarket.marketTotal.baselineMeta = {
+      requestedMode: 'avg_5d',
+      effectiveMode: 'prev_day',
+      targetDays: 5,
+      sampleDays: 1,
+      fallbackToPrevDay: true,
+      sampleDates: ['2026-11-24'],
+    };
+    const fbStd = renderHud({ shell: makeShellState('standard'), market: fbMarket });
+    expect(fbStd).toContain('基线回退：上一交易日');
+
+    // 标准模式与极简模式 HUD 呼吸告警横幅均应同步展示触发时非默认基线口径，且默认 prev_day 零改动
+    const defaultAlert: AlertDispatchPayload = {
+      id: 10,
+      symbol: 'MARKET_TOTAL',
+      name: '沪深两市',
+      tradeDate: '2026-11-25',
+      minuteIndex: 42,
+      direction: 'SURGE',
+      slope: 4.5,
+      windowMultiple: 1.85,
+      cumRatio: 0.16,
+      message: '沪深两市快速放量：斜率 +4.50%/分，区间量比 1.85x',
+      createdAt: Date.now(),
+      isRead: false,
+      isSimulated: false,
+      muted: false,
+    };
+    const defaultAlertStd = renderHud({
+      shell: makeShellState('standard'),
+      activeAlert: defaultAlert,
+    });
+    expect(defaultAlertStd).toContain('沪深两市 · 急放 (+4.50%/分 · 1.85x)');
+    expect(defaultAlertStd).not.toContain('较近');
+
+    const avgAlert: AlertDispatchPayload = {
+      ...defaultAlert,
+      message: '沪深两市快速放量（较近 5 日同期）：斜率 +4.50%/分，区间量比 1.85x',
+    };
+    const avgAlertStd = renderHud({
+      shell: makeShellState('standard'),
+      activeAlert: avgAlert,
+    });
+    expect(avgAlertStd).toContain('沪深两市 · 急放 · 较近 5 日同期 (+4.50%/分 · 1.85x)');
+
+    const fbAlert: AlertDispatchPayload = {
+      ...defaultAlert,
+      direction: 'SHRINK',
+      slope: -3.8,
+      windowMultiple: 0.52,
+      message: '沪深两市快速缩量（基线回退：上一交易日）：斜率 -3.80%/分，区间量比 0.52x',
+    };
+    const fbAlertStd = renderHud({
+      shell: makeShellState('standard'),
+      activeAlert: fbAlert,
+    });
+    expect(fbAlertStd).toContain('沪深两市 · 急缩 · 基线回退：上一交易日 (-3.80%/分 · 0.52x)');
   });
 });

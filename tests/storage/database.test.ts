@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AppDatabase } from '../../src/main/storage/database';
-import type { FusionPositionRow, TradingDayRow } from '../../src/shared/types';
+import type { TradingDayRow } from '../../src/shared/types';
 
 const tempDirs: string[] = [];
 
@@ -30,21 +30,6 @@ afterEach(() => {
 });
 
 describe('AppDatabase', () => {
-  it('persists and removes Fusion positions', () => {
-    const db = new AppDatabase(':memory:');
-    const row: FusionPositionRow = {
-      symbol: '588000.SH', name: '科创50ETF', status: 'OPEN', entryDate: '2026-12-01', entryMinuteIndex: 30,
-      entryPrice: 1.2, entryDayMaxPrice: 1.22, holdTradingDays: 0, lastEvalDate: '2026-12-01', lastEvalMinuteIndex: 30,
-      refHigh: 1.22, seenPullback: false, troughSinceHigh: 1.2, inSurge: true, surgeStartMinuteIndex: 30,
-      surgeMaxPrice: 1.22, surgeVolSum: 100, surgeVolCount: 1, seenAboveVwap: true, belowVwapCount: 0,
-      pendingExitReason: null, entriesTodayDate: '2026-12-01', entriesTodayCount: 1, updatedAt: 1,
-    };
-    db.upsertFusionPosition(row);
-    expect(db.getFusionPositions()).toEqual([row]);
-    db.deleteFusionPosition(row.symbol);
-    expect(db.getFusionPositions()).toEqual([]);
-    db.close();
-  });
   it('supports idempotent initialization without losing existing data', () => {
     const dbPath = createTempDbPath();
 
@@ -463,26 +448,508 @@ describe('AppDatabase', () => {
 
     db.close();
   });
-});
 
-import { recordFusion } from '../../src/main/storage/fusionManual';
+  it('summarizes recorded trading dates with SH and SZ bar counts descending', () => {
+    const db = new AppDatabase(':memory:');
+    db.upsertIntradayBars([
+      {
+        symbol: '000001.SH',
+        tradeDate: '2026-11-24',
+        minuteIndex: 0,
+        minuteStr: '09:30',
+        price: 3300,
+        cumVolume: 1000,
+        cumTurnover: 1e9,
+        barTurnover: 1e9,
+        source: 'tencent',
+      },
+      {
+        symbol: '000001.SH',
+        tradeDate: '2026-11-25',
+        minuteIndex: 0,
+        minuteStr: '09:30',
+        price: 3310,
+        cumVolume: 1000,
+        cumTurnover: 1e9,
+        barTurnover: 1e9,
+        source: 'tencent',
+      },
+      {
+        symbol: '399106.SZ',
+        tradeDate: '2026-11-25',
+        minuteIndex: 0,
+        minuteStr: '09:30',
+        price: 2100,
+        cumVolume: 1000,
+        cumTurnover: 1.2e9,
+        barTurnover: 1.2e9,
+        source: 'tencent',
+      },
+    ]);
 
-it('手动登记校验标的、价格、防重、重启恢复及平仓版本', () => {
-  const file = createTempDbPath();
-  const db = new AppDatabase(file);
-  const buy = { kind: 'buy', symbol: '588000.SH', price: 1.123 } as const;
-  expect(() => recordFusion(db, buy)).toThrow('自选股');
-  db.upsertWatchlistItem({ symbol: buy.symbol, name: 'ETF', sortOrder: 0, alertEnabled: true, customThresholdsJson: null });
-  for (const price of [NaN, Infinity, 0, -1]) expect(() => recordFusion(db, { ...buy, price })).toThrow();
-  const [row] = recordFusion(db, buy);
-  expect(row.entryPrice).toBe(1.123);
-  expect(() => recordFusion(db, buy)).toThrow('已有');
-  db.close();
-  const reopened = new AppDatabase(file);
-  expect(reopened.getFusionPositions()).toEqual([row]);
-  const close = { kind: 'close', symbol: buy.symbol, version: row.updatedAt } as const;
-  expect(recordFusion(reopened, close)[0].status).toBe('CLOSED');
-  expect(recordFusion(reopened, buy)[0].entriesTodayCount).toBe(2);
-  expect(() => recordFusion(reopened, close)).toThrow('变化');
-  reopened.close();
+    expect(db.getRecordedDateSummaries()).toEqual([
+      { tradeDate: '2026-11-25', shBarCount: 1, szBarCount: 1 },
+      { tradeDate: '2026-11-24', shBarCount: 1, szBarCount: 0 },
+    ]);
+
+    db.close();
+  });
+
+  it('migrates legacy intraday_bars NOT NULL bar_turnover column to nullable and preserves existing rows', () => {
+    const dbPath = createTempDbPath();
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE intraday_bars (
+        symbol TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        minute_str TEXT NOT NULL,
+        price REAL NOT NULL,
+        cum_volume REAL NOT NULL,
+        cum_turnover REAL NOT NULL,
+        bar_turnover REAL NOT NULL,
+        source TEXT NOT NULL,
+        PRIMARY KEY (symbol, trade_date, minute_index)
+      );
+      INSERT INTO intraday_bars VALUES (
+        '000001.SH', '2026-11-24', 0, '09:30', 3300, 1000, 1000000000, 1000000000, 'tencent'
+      );
+    `);
+    legacy.close();
+
+    const db = new AppDatabase(dbPath);
+    expect(db.getIntradayBars('000001.SH', '2026-11-24')).toHaveLength(1);
+    db.upsertIntradayBars([
+      {
+        symbol: '000001.SH',
+        tradeDate: '2026-11-24',
+        minuteIndex: 5,
+        minuteStr: '09:35',
+        price: 3310,
+        cumVolume: 6000,
+        cumTurnover: 6e9,
+        barTurnover: null,
+        source: 'tencent',
+      },
+    ]);
+    const rows = db.getIntradayBars('000001.SH', '2026-11-24');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].barTurnover).toBe(1e9);
+    expect(rows[1].barTurnover).toBeNull();
+    db.close();
+  });
+
+  it('migrates legacy alert_events NOT NULL schema idempotently, preserves IDs/rows, writes nullable threshold events, and prunes after 30 trading days', () => {
+    const dbPath = createTempDbPath();
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE alert_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        direction TEXT NOT NULL,
+        slope REAL NOT NULL,
+        window_multiple REAL NOT NULL,
+        cum_ratio REAL NOT NULL,
+        message TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        is_read INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO alert_events (
+        id, symbol, name, trade_date, minute_index, direction,
+        slope, window_multiple, cum_ratio, message, created_at, is_read
+      ) VALUES
+        (7, 'MARKET_TOTAL', '沪深两市', '2026-11-24', 15, 'SURGE', 3.4, 1.8, 0.12, '旧急放记录', 1795485000000, 1),
+        (19, '300750.SZ', '宁德时代', '2026-11-24', 40, 'SHRINK', -3.6, 0.55, -0.09, '旧急缩记录', 1795486800000, 0);
+    `);
+    legacy.close();
+
+    // 首次升级迁移
+    const db1 = new AppDatabase(dbPath);
+    const migratedRows = db1.getAlertEvents('2026-11-24');
+    expect(migratedRows).toHaveLength(2);
+    expect(migratedRows.map((r) => r.id)).toEqual([19, 7]);
+    expect(migratedRows[0]).toMatchObject({
+      id: 19,
+      symbol: '300750.SZ',
+      eventType: 'VOLUME_SLOPE',
+      direction: 'SHRINK',
+      slope: -3.6,
+      windowMultiple: 0.55,
+      cumRatio: -0.09,
+      ruleKey: null,
+      thresholdMeta: null,
+      isRead: false,
+    });
+    expect(migratedRows[1]).toMatchObject({
+      id: 7,
+      symbol: 'MARKET_TOTAL',
+      eventType: 'VOLUME_SLOPE',
+      direction: 'SURGE',
+      isRead: true,
+    });
+
+    // 写入带 null 斜率/倍数/同比的阈值提醒事件，新 id 应大于旧最大 id (19)
+    const thresholdId = db1.insertAlertEvent({
+      symbol: 'MARKET_TOTAL',
+      name: '沪深两市',
+      tradeDate: '2026-11-24',
+      minuteIndex: 55,
+      eventType: 'MARKET_MILESTONE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'MARKET_TOTAL:MARKET_MILESTONE:10000',
+      thresholdMeta: {
+        ruleType: 'MARKET_MILESTONE',
+        thresholdValue: 1e12,
+        actualValue: 1.005e12,
+        unit: 'CNY',
+        tone: 'up',
+      },
+      message: '沪深两市累计成交额突破 10000 亿（当前 10050 亿）',
+      createdAt: 1795489000000,
+    });
+    expect(thresholdId).toBeGreaterThan(19);
+    expect(db1.getTriggeredRuleKeys('2026-11-24')).toEqual(['MARKET_TOTAL:MARKET_MILESTONE:10000']);
+    db1.close();
+
+    // 重复打开数据库（二次执行 initSchema）应完全幂等且不丢/改写既有记录
+    const db2 = new AppDatabase(dbPath);
+    const afterReopen = db2.getAlertEvents('2026-11-24');
+    expect(afterReopen).toHaveLength(3);
+    expect(afterReopen[0]).toMatchObject({
+      id: thresholdId,
+      eventType: 'MARKET_MILESTONE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'MARKET_TOTAL:MARKET_MILESTONE:10000',
+      thresholdMeta: {
+        ruleType: 'MARKET_MILESTONE',
+        thresholdValue: 1e12,
+        actualValue: 1.005e12,
+        unit: 'CNY',
+        tone: 'up',
+      },
+    });
+    expect(afterReopen[1].id).toBe(19);
+    expect(afterReopen[2].id).toBe(7);
+
+    // 验证 30 交易日滚动清理一并清理过期阈值事件
+    const days: TradingDayRow[] = Array.from({ length: 32 }, (_, idx) => ({
+      date: makeDate(idx),
+      isOpen: true,
+    }));
+    db2.upsertTradingDays(days);
+    db2.insertAlertEvent({
+      symbol: '588170.SH',
+      name: '科创半导体ETF',
+      tradeDate: days[0].date,
+      minuteIndex: 20,
+      eventType: 'PRICE_ABOVE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: '588170.SH:PRICE_ABOVE:3.856',
+      thresholdMeta: {
+        ruleType: 'PRICE_ABOVE',
+        thresholdValue: 3.856,
+        actualValue: 3.86,
+        unit: 'PRICE',
+        tone: 'up',
+      },
+      message: '科创半导体ETF价格上破 3.856',
+      createdAt: 1700000000000,
+    });
+    const pruneRes = db2.pruneOlderThanTradingDays(30, days[31].date);
+    expect(pruneRes.pruned).toBe(true);
+    expect(db2.getAlertEvents(days[0].date)).toHaveLength(0);
+    db2.close();
+  });
+
+  it('preserves sqlite_sequence high-water mark across alert_events rebuild migration even when tail rows were pruned or table is empty, and migrates pre-is_read schema', () => {
+    // 场景 1：极老旧库（无 is_read 列）且尾部 id=50 曾被删除/清理（seq=50，存活仅 id=10）
+    const dbPath1 = createTempDbPath();
+    const legacy1 = new DatabaseSync(dbPath1);
+    legacy1.exec(`
+      CREATE TABLE alert_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        direction TEXT NOT NULL,
+        slope REAL NOT NULL,
+        window_multiple REAL NOT NULL,
+        cum_ratio REAL NOT NULL,
+        message TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      INSERT INTO alert_events (
+        id, symbol, name, trade_date, minute_index, direction,
+        slope, window_multiple, cum_ratio, message, created_at
+      ) VALUES
+        (10, '000001.SH', '上证指数', '2026-11-24', 10, 'SURGE', 3.2, 1.6, 0.1, '旧记录10', 1795484000000),
+        (50, '000001.SH', '上证指数', '2026-11-24', 20, 'SURGE', 3.5, 1.7, 0.12, '已清理记录50', 1795485000000);
+      DELETE FROM alert_events WHERE id = 50;
+    `);
+    legacy1.close();
+
+    const db1 = new AppDatabase(dbPath1);
+    const existing1 = db1.getAlertEvents('2026-11-24');
+    expect(existing1).toHaveLength(1);
+    expect(existing1[0]).toMatchObject({
+      id: 10,
+      eventType: 'VOLUME_SLOPE',
+      isRead: false,
+    });
+    const newId1 = db1.insertAlertEvent({
+      symbol: 'MARKET_TOTAL',
+      name: '沪深两市',
+      tradeDate: '2026-11-24',
+      minuteIndex: 35,
+      eventType: 'MARKET_MILESTONE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'MARKET_TOTAL:MARKET_MILESTONE:10000',
+      thresholdMeta: null,
+      message: '里程碑',
+      createdAt: 1795486000000,
+    });
+    expect(newId1).toBe(51);
+    db1.close();
+
+    // 场景 2：旧库历史记录全部被清理成空表（sqlite_sequence.seq = 88），迁移后仍不得复用历史 ID
+    const dbPath2 = createTempDbPath();
+    const legacy2 = new DatabaseSync(dbPath2);
+    legacy2.exec(`
+      CREATE TABLE alert_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        direction TEXT NOT NULL,
+        slope REAL NOT NULL,
+        window_multiple REAL NOT NULL,
+        cum_ratio REAL NOT NULL,
+        message TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        is_read INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO alert_events VALUES
+        (88, '000001.SH', '上证指数', '2026-10-01', 10, 'SURGE', 3.1, 1.6, 0.1, '过期记录', 1790000000000, 1);
+      DELETE FROM alert_events;
+    `);
+    legacy2.close();
+
+    const db2 = new AppDatabase(dbPath2);
+    const newId2 = db2.insertAlertEvent({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-11-24',
+      minuteIndex: 40,
+      eventType: 'PRICE_ABOVE',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: '600519.SH:PRICE_ABOVE:1500',
+      thresholdMeta: null,
+      message: '上破 1500',
+      createdAt: 1795487000000,
+    });
+    expect(newId2).toBe(89);
+    db2.close();
+  });
+
+  it('supports installed_plugins CRUD, idempotent plugin_meta_json migration, hydration prefix isolation, daily counts, and 30-day pruning', () => {
+    // 1. 从缺 plugin_meta_json 的已有 alert_events 表幂等迁移（保留原 id 与记录）
+    const dbPath = createTempDbPath();
+    const prePluginDb = new DatabaseSync(dbPath);
+    prePluginDb.exec(`
+      CREATE TABLE alert_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        minute_index INTEGER NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'VOLUME_SLOPE',
+        direction TEXT,
+        slope REAL,
+        window_multiple REAL,
+        cum_ratio REAL,
+        rule_key TEXT,
+        threshold_meta_json TEXT,
+        message TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        is_read INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO alert_events (
+        id, symbol, name, trade_date, minute_index, event_type,
+        rule_key, message, created_at, is_read
+      ) VALUES (
+        42, '600519.SH', '贵州茅台', '2026-12-25', 15, 'PRICE_ABOVE',
+        '600519.SH:PRICE_ABOVE:1500', '上破 1500', 1798165800000, 0
+      );
+    `);
+    prePluginDb.close();
+
+    const db = new AppDatabase(dbPath);
+
+    // 2. installed_plugins CRUD
+    db.upsertInstalledPlugin({
+      id: 'community.vwap-t-trade',
+      fileName: 'community.vwap-t-trade.mjs',
+      moduleFormat: 'esm',
+      enabled: true,
+      replayEnabled: true,
+      configJson: JSON.stringify({ global: { buyDevPct: -1.5 }, perSymbol: {} }),
+      sha256: 'abc123',
+      installedAt: 1000,
+      updatedAt: 1000,
+    });
+    expect(db.getInstalledPlugins()).toHaveLength(1);
+    expect(db.getInstalledPlugin('community.vwap-t-trade')?.sha256).toBe('abc123');
+    expect(
+      db.updateInstalledPlugin('community.vwap-t-trade', { enabled: false, sha256: 'def456' })
+    ).toBe(true);
+    expect(db.getInstalledPlugin('community.vwap-t-trade')?.enabled).toBe(false);
+    expect(db.getInstalledPlugin('community.vwap-t-trade')?.sha256).toBe('def456');
+
+    // 3. PLUGIN_SIGNAL 写入、前缀水合严格隔离与每日计数恢复
+    db.insertAlertEvent({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: '2026-12-25',
+      minuteIndex: -1,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'PLUGIN:community.vwap-t-trade:600519.SH:AUCTION_SIGNAL',
+      thresholdMeta: null,
+      pluginMeta: {
+        pluginId: 'community.vwap-t-trade',
+        pluginName: '分时均价线做T提醒',
+        tag: '竞价信号',
+        tone: 'up',
+        chartMarker: { label: '竞买', shape: 'triangleUp', color: '#f85149' },
+      },
+      message: '集合竞价触发',
+      createdAt: 1798161900000,
+    });
+    db.insertAlertEvent({
+      symbol: '300750.SZ',
+      name: '宁德时代',
+      tradeDate: '2026-12-25',
+      minuteIndex: 20,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'PLUGIN:community.vwap-t-trade:300750.SZ:VWAP_BUY',
+      thresholdMeta: null,
+      pluginMeta: {
+        pluginId: 'community.vwap-t-trade',
+        pluginName: '分时均价线做T提醒',
+        tag: '做T低吸',
+        tone: 'up',
+      },
+      message: '低吸触发',
+      createdAt: 1798166000000,
+    });
+
+    // 内置阈值水合严禁混入 PLUGIN: 前缀；插件水合仅返回 PLUGIN: 前缀
+    expect(db.getTriggeredRuleKeys('2026-12-25')).toEqual(['600519.SH:PRICE_ABOVE:1500']);
+    expect(db.getTriggeredPluginRuleKeys('2026-12-25').sort()).toEqual([
+      'PLUGIN:community.vwap-t-trade:300750.SZ:VWAP_BUY',
+      'PLUGIN:community.vwap-t-trade:600519.SH:AUCTION_SIGNAL',
+    ]);
+    expect(db.getPluginDailyAlertCounts('2026-12-25')).toEqual({
+      'community.vwap-t-trade': 2,
+    });
+
+    const events = db.getAlertEvents('2026-12-25');
+    expect(events.find((e) => e.id === 42)?.eventType).toBe('PRICE_ABOVE');
+    const auctionEvent = events.find((e) => e.minuteIndex === -1);
+    expect(auctionEvent?.pluginMeta?.chartMarker?.label).toBe('竞买');
+
+    // 4. 30 交易日滚动清理同样覆盖 PLUGIN_SIGNAL
+    const days: TradingDayRow[] = Array.from({ length: 3 }, (_, idx) => ({
+      date: makeDate(idx),
+      isOpen: true,
+    }));
+    db.upsertTradingDays(days);
+    db.insertAlertEvent({
+      symbol: '600519.SH',
+      name: '贵州茅台',
+      tradeDate: makeDate(0),
+      minuteIndex: 10,
+      eventType: 'PLUGIN_SIGNAL',
+      direction: null,
+      slope: null,
+      windowMultiple: null,
+      cumRatio: null,
+      ruleKey: 'PLUGIN:community.vwap-t-trade:600519.SH:OLD',
+      pluginMeta: { pluginId: 'community.vwap-t-trade', pluginName: 'T', tag: '旧', tone: 'neutral' },
+      message: '旧信号',
+      createdAt: 1000,
+    });
+    const pruneRes = db.pruneOlderThanTradingDays(2, makeDate(2));
+    expect(pruneRes.pruned).toBe(true);
+    expect(db.getAlertEvents(makeDate(0))).toHaveLength(0);
+
+    expect(db.removeInstalledPlugin('community.vwap-t-trade')).toBe(true);
+    expect(db.getInstalledPlugins()).toHaveLength(0);
+    db.close();
+  });
+
+  it('migrates legacy installed_plugins without manifest_json idempotently across repeated opens', () => {
+    const dbPath = createTempDbPath();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE installed_plugins (
+        id TEXT PRIMARY KEY,
+        file_name TEXT NOT NULL,
+        module_format TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        replay_enabled INTEGER NOT NULL DEFAULT 1,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        sha256 TEXT NOT NULL,
+        installed_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO installed_plugins (
+        id, file_name, module_format, enabled, replay_enabled, config_json, sha256, installed_at, updated_at
+      ) VALUES (
+        'community.legacy', 'community.legacy.mjs', 'esm', 0, 1, '{"global":{"x":1},"perSymbol":{}}', 'abc', 100, 100
+      );
+    `);
+    raw.close();
+
+    const db1 = new AppDatabase(dbPath);
+    const loaded1 = db1.getInstalledPlugin('community.legacy');
+    expect(loaded1?.manifestJson).toBeNull();
+    db1.updateInstalledPlugin('community.legacy', {
+      manifestJson: JSON.stringify({ apiVersion: 1, id: 'community.legacy', version: '1.0.0' }),
+    });
+    db1.close();
+
+    // 二次打开旧库迁移保持幂等并保留已写回的 manifest_json
+    const db2 = new AppDatabase(dbPath);
+    const loaded2 = db2.getInstalledPlugin('community.legacy');
+    expect(loaded2?.manifestJson).toContain('"version":"1.0.0"');
+    db2.close();
+  });
 });

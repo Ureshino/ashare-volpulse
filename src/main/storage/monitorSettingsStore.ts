@@ -1,6 +1,8 @@
 import {
+  ALLOWED_BASELINE_MODES,
   ALLOWED_SLOPE_WINDOWS,
   CORE_INDEX_SYMBOLS,
+  DEFAULT_BASELINE_MODE,
   DEFAULT_POLLING_INTERVAL_SEC,
   MAX_POLLING_INTERVAL_SEC,
   MIN_POLLING_INTERVAL_SEC,
@@ -8,12 +10,22 @@ import {
   normalizeEnabledCoreIndices,
   normalizeEnabledOptionalIndices,
 } from '../../shared/constants';
-import type { AlertMatchModeType, MonitorConfig, SlopeWindowOption } from '../../shared/types';
-import type { FusionStrategyConfig } from '../../shared/types';
+import {
+  DEFAULT_MARKET_THRESHOLD_RULES,
+  sanitizeIndexThresholdRules,
+  sanitizeMarketThresholdRules,
+} from '../../shared/thresholdRules';
+import type {
+  AlertMatchModeType,
+  BaselineMode,
+  MonitorConfig,
+  SlopeWindowOption,
+} from '../../shared/types';
 import type { AppDatabase } from './database';
 
 export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
   pollingIntervalSec: DEFAULT_POLLING_INTERVAL_SEC,
+  baselineMode: DEFAULT_BASELINE_MODE,
   expandThresholdPct: 5,
   shrinkThresholdPct: -5,
   slopeWindow: 5,
@@ -26,13 +38,12 @@ export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
   cooldownMinutes: 5,
   enabledCoreIndices: [...CORE_INDEX_SYMBOLS],
   enabledOptionalIndices: [],
-  fusionStrategy: {
-    enabled: false, popupWindowEnabled: true, preset: 'high_avg_ref', etfW: 5, etfShrinkL: 10, etfShrinkTh: 0.95, etfExpandTh: 1.35,
-    etfTurnDelta: 0.25, etfSpikeCap: 3.5, mktFilterMode: 'proj_rising', mktFilterTh: 0, vwapProx: 0.002, maxVwapDist: 0.015,
-    antiKnife: true, sessionStartBar: 14, sessionEndBar: 209, rl2: true, rl2Band: 0.0025, rl2Shrink: -0.1, maxEntriesPerDay: 1,
-    d1Grace: 15, d2Grace: 10, vwapBuf: 0.002, vwapConfirm: 5, tWait: 60, pbPct: 0.005, nearHighPct: 0.002, brkEps: 0.001,
-    shrinkExitThresh: 1, enableR1D2: false, r1D2Slope: -0.01, feeRate: 0.0004, stopLoss: -0.02, maxHoldDays: 1, overnightGate: 'always', enforceLimits: true,
-  } satisfies FusionStrategyConfig,
+  marketThresholds: {
+    turnoverMilestonesYi: [],
+    predictedAboveYi: null,
+    predictedBelowYi: null,
+  },
+  indexThresholds: {},
 };
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number, digits = 2): number {
@@ -59,6 +70,13 @@ function normalizeMatchMode(value: unknown, fallback: AlertMatchModeType): Alert
   return value === 'AND' || value === 'OR' ? value : fallback;
 }
 
+function normalizeBaselineMode(value: unknown, fallback: BaselineMode): BaselineMode {
+  if (typeof value === 'string' && (ALLOWED_BASELINE_MODES as readonly string[]).includes(value)) {
+    return value as BaselineMode;
+  }
+  return fallback;
+}
+
 /** 校验并规范化监控与告警全局配置 */
 export function sanitizeMonitorConfig(
   raw: Partial<MonitorConfig> | null | undefined,
@@ -75,6 +93,7 @@ export function sanitizeMonitorConfig(
         0
       )
     ),
+    baselineMode: normalizeBaselineMode(src.baselineMode, base.baselineMode),
     expandThresholdPct: clampNumber(src.expandThresholdPct, 0.5, 100, base.expandThresholdPct, 1),
     shrinkThresholdPct: clampNegative(src.shrinkThresholdPct, -100, -0.5, base.shrinkThresholdPct, 1),
     slopeWindow: normalizeSlopeWindow(src.slopeWindow, base.slopeWindow),
@@ -115,9 +134,11 @@ export function sanitizeMonitorConfig(
     enabledOptionalIndices: Array.isArray(src.enabledOptionalIndices)
       ? normalizeEnabledOptionalIndices(src.enabledOptionalIndices)
       : normalizeEnabledOptionalIndices(base.enabledOptionalIndices),
-    fusionStrategy: src.fusionStrategy && typeof src.fusionStrategy === 'object'
-      ? { ...base.fusionStrategy, ...(src.fusionStrategy as Partial<FusionStrategyConfig>) } as FusionStrategyConfig
-      : base.fusionStrategy,
+    marketThresholds: sanitizeMarketThresholdRules(
+      src.marketThresholds,
+      base.marketThresholds ?? DEFAULT_MARKET_THRESHOLD_RULES
+    ),
+    indexThresholds: sanitizeIndexThresholdRules(src.indexThresholds, base.indexThresholds ?? {}),
   };
 }
 
